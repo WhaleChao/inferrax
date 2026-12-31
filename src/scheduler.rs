@@ -1179,7 +1179,7 @@ impl<'a> Scheduler<'a> {
             session.push_history(suffix_u32);
         }
         let disk_enabled = self.kv_store.is_some();
-        let pending_checkpoints = if self.prefix_cache_cap > 0 || disk_enabled {
+        let mut pending_checkpoints = if self.prefix_cache_cap > 0 || disk_enabled {
             select_prefill_checkpoints(checkpoints, cached_len, tokens.len(), &new_image_keys)
         } else {
             Vec::new()
@@ -1188,7 +1188,7 @@ impl<'a> Scheduler<'a> {
         // every session of a harness), the boundary right before the final message
         // (e.g. end of system prompt after tools, or end of prior turn before a short user
         // turn), and the final semantic boundary when it sits well before `prompt_len`.
-        let disk_checkpoints: Vec<usize> = if disk_enabled {
+        let mut disk_checkpoints: Vec<usize> = if disk_enabled {
             let sem: Vec<usize> = pending_checkpoints
                 .iter()
                 .copied()
@@ -1212,6 +1212,22 @@ impl<'a> Scheduler<'a> {
         } else {
             Vec::new()
         };
+        // A client that changes the end of its system+tools block (one more tool, say) misses
+        // the save at that boundary, so also keep one inside the block.
+        let inner = checkpoints.iter().min().and_then(|&first| inner_checkpoint(first, self.disk_interval));
+        if let Some(cp) = inner.filter(|&cp| {
+            disk_enabled
+                && cp > cached_len
+                && cp < tokens.len()
+                && cp >= self.disk_min_tokens
+                && !new_image_keys.iter().any(|k| cp > k.start && cp < k.start + k.n_tokens)
+        }) {
+            for list in [&mut pending_checkpoints, &mut disk_checkpoints] {
+                if let Err(at) = list.binary_search(&cp) {
+                    list.insert(at, cp);
+                }
+            }
+        }
         let prompt_len = tokens.len();
         self.ids.insert(id.to_owned(), handle);
         self.sequences.insert(handle, Sequence {
@@ -2441,6 +2457,13 @@ fn trim_entry_snapshots(snaps: &mut Vec<Arc<crate::decoder::PromptSnapshot>>, ma
     snaps.insert(0, first);
 }
 
+/// The last multiple of `interval` at least half an interval before `first`. Prompts that
+/// share the start of the block share the position, and so the saved file.
+fn inner_checkpoint(first: usize, interval: usize) -> Option<usize> {
+    let cp = first.checked_sub(interval.div_ceil(2))? / interval * interval;
+    (cp > 0).then_some(cp)
+}
+
 fn select_prefill_checkpoints(
     raw: &[usize],
     cached_len: usize,
@@ -2577,7 +2600,17 @@ fn mtp_effective_cap(
 
 #[cfg(test)]
 mod tests {
-    use super::{mtp_effective_cap, mtp_eviction_backoff};
+    use super::{inner_checkpoint, mtp_effective_cap, mtp_eviction_backoff};
+
+    #[test]
+    fn inner_checkpoint_stays_on_the_grid_and_clear_of_the_boundary() {
+        assert_eq!(inner_checkpoint(28_820, 4096), Some(24_576));
+        // Slightly different tool lists share one position.
+        assert_eq!(inner_checkpoint(29_143, 4096), Some(24_576));
+        assert_eq!(inner_checkpoint(6_144, 4096), Some(4_096));
+        assert_eq!(inner_checkpoint(6_143, 4096), None);
+        assert_eq!(inner_checkpoint(0, 4096), None);
+    }
 
     #[test]
     fn deepseek_v41_mtp_exempt_from_eviction_backoff_and_ewma_clamp() {

@@ -686,6 +686,33 @@ fn scheduler_ssd_prefix_cache_restores_across_restart_bit_for_bit() {
 }
 
 #[test]
+fn scheduler_ssd_prefix_cache_survives_a_change_at_the_end_of_the_tool_list() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("inner");
+    let p1 = vec![0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1];
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        s.set_disk_interval(4);
+        // The system+tools block ends at 14, so the inner save is at 12.
+        s.submit_with_checkpoints("t1", p1.clone(), 3, &[14]).unwrap();
+        let out: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c, &p1, 3));
+        s.flush_disk_cache();
+    }
+
+    // The block changes at 13: the save at 14 no longer matches, the one at 12 does.
+    let mut s = disk_scheduler(&c, &dir, 0);
+    s.set_disk_interval(4);
+    let mut p2 = p1.clone();
+    p2[13] = 0;
+    let l = s.submit_with_checkpoints("t2", p2.clone(), 3, &[14]).unwrap();
+    assert_eq!(l.disk_tokens, 12);
+    let out: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out, cold(&c, &p2, 3));
+}
+
+#[test]
 fn scheduler_ssd_prefix_cache_corrupt_files_and_mismatched_runtime_fall_back_to_prefill() {
     let f = Fixture::new(64, &[], false);
     let c = f.open();
