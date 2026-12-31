@@ -1,4 +1,4 @@
-use inferrax::{Checkpoint, greedy_token, scheduler::{Event, Scheduler}};
+use inferrax::{Checkpoint, GenerationControls, SamplingParams, ToolCallMarkers, ToolNameGrammar, greedy_token, scheduler::{Event, Scheduler}};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
@@ -10,7 +10,7 @@ use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 struct Fixture(PathBuf);
 
 #[derive(Clone, Copy)]
-enum PackedPlanes { Standard, GateOverflow, Distinct, DistinctQ8, DownOverflow, AttentionOverflow, Mixer, MixerOverflow }
+enum PackedPlanes { Standard, GateOverflow, Distinct, DistinctQ8, DownOverflow, AttentionOverflow, Mixer, MixerOverflow, HeadOverflow }
 
 #[derive(Default)]
 struct Shard {
@@ -116,10 +116,13 @@ impl Fixture {
         let mut s = Shard { extra_layers: depth - 2, ..Shard::default() };
         let row: Vec<_> = (0..256).map(|i| (i % 7 + 1) as f32 * 0.2).collect();
         let opposite: Vec<_> = row.iter().map(|x| -x).collect();
-        let weights = [row.clone(), opposite.clone(), vec![0.1;256], vec![0.;256]].concat();
-        for base in ["model.embed_tokens", "lm_head"] {
-            s.floats(&format!("{base}.weight"), &[4,256], &weights);
+        let mut weights = [row.clone(), opposite.clone(), vec![0.1;256], vec![0.;256]].concat();
+        s.floats("model.embed_tokens.weight", &[4,256], &weights);
+        if matches!(planes, PackedPlanes::HeadOverflow) {
+            // Only the dot product overflows. Token 3 has a zero embedding.
+            weights[3 * 256..].fill(f32::MAX);
         }
+        s.floats("lm_head.weight", &[4,256], &weights);
         let layer = "model.layers.0";
         for base in ["model.layers.0.attn_hyper_connection", "model.layers.0.mlp_hyper_connection",
                      "model.hyper_connection_mixer"] {
@@ -466,6 +469,166 @@ fn qwen4_verified_scheduler_clips_windows_and_preserves_each_history() {
             assert!(stats.verified > stats.accepted && stats.accepted > 0, "{budget}: {stats:?}");
             assert_eq!(stats.replayed, 0, "a mismatch should repair state without another trunk pass");
         } else { assert_eq!(stats.verified, 0); }
+    }
+}
+
+// Outputs of two concurrent requests, plus how many drafts were verified and accepted.
+fn controlled(c: &Checkpoint, lookahead: usize, prompts: &[Vec<u32>], controls: &GenerationControls)
+    -> (Vec<Vec<u32>>, usize, usize)
+{
+    let mut s = Scheduler::with_lookahead(c, 2, 16, lookahead).unwrap();
+    for (i, p) in prompts.iter().enumerate() {
+        s.submit_with_controls(&i.to_string(), p.clone(), 12, &[], None, controls.clone()).unwrap();
+    }
+    let events = drain(&mut s);
+    assert!(events.iter().all(|e| e.error.is_none()), "{events:?}");
+    let out = (0..prompts.len()).map(|i| events.iter().filter(|e| e.id == i.to_string())
+        .filter_map(|e| e.token).collect()).collect();
+    (out, s.draft_stats().verified, s.draft_stats().accepted)
+}
+
+#[test]
+fn qwen4_drafting_does_not_change_sampled_output() {
+    let fixture = Fixture::with_bad_token(true, false, 0.5);
+    let c = fixture.open();
+    let prompts = [vec![0; 6], vec![1,1,1,1,1,1,0,1,0,1,0]];
+    // One candidate left: sampling must reproduce the greedy reference.
+    let top1 = SamplingParams { temperature: 1.0, top_k: 1, ..SamplingParams::GREEDY };
+    let (out, _, accepted) = controlled(&c, 7, &prompts, &GenerationControls { sampling: top1, ..Default::default() });
+    for (p, got) in prompts.iter().zip(&out) { assert_eq!(*got, reference(&c, p, 12)); }
+    assert!(accepted > 0);
+
+    let (mut verified, mut accepted, mut distinct) = (0, 0, std::collections::BTreeSet::new());
+    for seed in 0..12 {
+        let sampling = SamplingParams { temperature: 1.0, top_p: 0.98, seed: Some(seed), ..SamplingParams::GREEDY };
+        let controls = GenerationControls { sampling, ..Default::default() };
+        let (plain, none, _) = controlled(&c, 0, &prompts, &controls);
+        let (drafted, v, a) = controlled(&c, 7, &prompts, &controls);
+        assert_eq!(none, 0);
+        assert_eq!(plain, drafted, "seed {seed}");
+        verified += v;
+        accepted += a;
+        distinct.insert(plain);
+    }
+    assert!(distinct.len() > 1, "sampling must vary with the seed");
+    assert!(verified > accepted && accepted > 0, "both outcomes must occur: {accepted}/{verified}");
+}
+
+#[test]
+fn qwen4_fused_top_k_shares_a_wait_with_greedy_and_respects_tool_names() {
+    let f = Fixture::packed_depth(true, PackedPlanes::Distinct, 2);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(4 << 20);
+    c.set_expert_cache_bytes(2 << 20).unwrap();
+    c.decoder().unwrap().advance(&[0, 1, 0, 1]).unwrap();
+    let sampling = SamplingParams { temperature: 100., top_k: 3, seed: Some(37), ..SamplingParams::GREEDY };
+    let controls = GenerationControls { sampling, ..Default::default() };
+    let (plain, _, _) = controlled(&c, 0, &[vec![0; 5]], &controls);
+    let markers = ToolCallMarkers { open: 0, close: None, think_open: None, think_close: None };
+    let grammar = ToolNameGrammar::build(markers, &["n".into()], |s| (s == "n").then_some(1)).unwrap();
+    let tool = GenerationControls {
+        sampling: SamplingParams { top_k: 1, ..sampling },
+        tool_names: Some(std::sync::Arc::new(grammar)),
+        starts_in_reasoning: false,
+    };
+    let mut s = Scheduler::new(&c, 3, 16).unwrap();
+    s.submit("greedy", vec![0; 5], 12).unwrap();
+    s.submit_with_controls("sample", vec![0; 5], 12, &[], None, controls).unwrap();
+    s.submit_with_controls("tool", vec![0; 5], 2, &[], None, tool).unwrap();
+    let before = c.metal_waits();
+    let mut events = s.tick().unwrap();
+    assert_eq!(c.metal_waits() - before, 1, "all three reductions must fuse");
+    let before = c.metal_waits();
+    events.extend(s.tick().unwrap());
+    assert_eq!(c.metal_waits() - before, 2, "only the grammar row needs a full projection");
+    events.extend(drain(&mut s));
+    assert_sequence(&events, "greedy", &[0; 12]);
+    assert_sequence(&events, "sample", &plain[0]);
+    assert_sequence(&events, "tool", &[0, 1]);
+}
+
+#[test]
+fn qwen4_fused_top_k_rejects_only_the_nonfinite_row() {
+    let f = Fixture::packed_depth(true, PackedPlanes::HeadOverflow, 2);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(4 << 20);
+    c.set_expert_cache_bytes(2 << 20).unwrap();
+    c.decoder().unwrap().advance(&[0, 1, 3]).unwrap();
+    let sampling = SamplingParams { temperature: 1., top_k: 1, seed: Some(3), ..SamplingParams::GREEDY };
+    let mut s = Scheduler::new(&c, 3, 16).unwrap();
+    for (id, prompt) in [("first", 3), ("overflow", 1), ("last", 3)] {
+        s.submit_with_controls(id, vec![prompt], 1, &[], None, GenerationControls { sampling, ..Default::default() }).unwrap();
+    }
+    let before = c.metal_waits();
+    let events = drain(&mut s);
+    assert_eq!(c.metal_waits() - before, 1, "the bad row must not trigger a batch fallback");
+    assert_sequence(&events, "first", &[0]);
+    assert_sequence(&events, "last", &[0]);
+    let bad = events.iter().find(|e| e.id == "overflow").unwrap();
+    assert!(bad.finished && bad.token.is_none());
+    assert!(bad.error.as_deref().is_some_and(|e| e.contains("non-finite logit")), "{bad:?}");
+}
+
+#[test]
+fn qwen4_fused_top_k_drafting_matches_full_logits() {
+    let f = Fixture::packed_depth(true, PackedPlanes::Distinct, 2);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(4 << 20);
+    c.set_expert_cache_bytes(2 << 20).unwrap();
+    let prompts = [vec![0; 5], vec![1; 5]];
+    let mut distinct = std::collections::BTreeSet::new();
+    let mut verified = 0;
+    for seed in 0..4 {
+        let sampling = SamplingParams { temperature: 100., top_k: 4, top_p: 0.98, min_p: 0.02, seed: Some(seed) };
+        let controls = GenerationControls { sampling, ..Default::default() };
+        // Four entries are the entire fixture vocabulary. k=0 and k>32 use
+        // full logits; the same seed and nucleus must draw the same tokens.
+        let (plain, _, _) = controlled(&c, 0, &prompts, &controls);
+        for top_k in [0, 33] {
+            let full = GenerationControls { sampling: SamplingParams { top_k, ..sampling }, ..Default::default() };
+            assert_eq!(controlled(&c, 0, &prompts, &full).0, plain, "seed={seed}, k={top_k}");
+        }
+        let (drafted, n, _) = controlled(&c, 3, &prompts, &controls);
+        assert_eq!(drafted, plain, "seed={seed}");
+        verified += n;
+        distinct.insert(plain);
+    }
+    assert!(verified > 0 && distinct.len() > 1);
+
+    // Confirm the sampled linear verify path really projects in the trunk CB.
+    let mut s = Scheduler::with_lookahead(&c, 2, 16, 3).unwrap();
+    let sampling = SamplingParams { temperature: 1., top_k: 1, seed: Some(1), ..SamplingParams::GREEDY };
+    s.submit_with_controls("a", prompts[0].clone(), 10, &[], None, GenerationControls { sampling, ..Default::default() }).unwrap();
+    s.submit("b", prompts[1].clone(), 10).unwrap();
+    s.tick().unwrap();
+    let before = c.metal_waits();
+    assert_eq!(s.tick().unwrap().len(), 8);
+    assert_eq!(c.metal_waits() - before, 1, "no standalone projection in mixed verify");
+    assert!(s.draft_stats().accepted > 0);
+}
+
+#[test]
+fn qwen4_drafting_cannot_bypass_the_tool_name_restriction() {
+    let fixture = Fixture::with_bad_token(true, false, 0.5);
+    let c = fixture.open();
+    // Token 0 opens a call and only token 1 may follow. The model and the prompt
+    // lookup drafts both want 0 again.
+    let markers = ToolCallMarkers { open: 0, close: None, think_open: None, think_close: None };
+    let grammar = ToolNameGrammar::build(markers, &["n".into()], |t| (t == "n").then_some(1)).unwrap();
+    let grammar = std::sync::Arc::new(grammar);
+    let prompts = [vec![0; 6], vec![1,1,1,1,1,1,0,1,0,1,0]];
+    assert_eq!(reference(&c, &prompts[0], 2), [0, 0]);
+    let hot = SamplingParams { temperature: 2.0, seed: Some(5), ..SamplingParams::GREEDY };
+    for sampling in [SamplingParams::GREEDY, hot] {
+        let controls = GenerationControls { sampling, tool_names: Some(grammar.clone()), starts_in_reasoning: false };
+        let (plain, _, _) = controlled(&c, 0, &prompts, &controls);
+        let (drafted, _, _) = controlled(&c, 7, &prompts, &controls);
+        assert_eq!(plain, drafted);
+        assert_eq!(plain[0].len(), 12);
+        assert!(plain.iter().flatten().any(|&t| t == 0));
+        for out in &plain {
+            assert!(out.windows(2).all(|w| w[0] != 0 || w[1] == 1), "{out:?}");
+        }
     }
 }
 

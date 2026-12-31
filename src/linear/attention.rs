@@ -2,6 +2,7 @@
 //! borrowed from the checkpoint. Only this sequence owns the private Metal state.
 use super::{Linear, NativeProjection, all_finite, c_char, c_void, metal_error, ptr};
 use crate::checkpoint::{Checkpoint, Matrix};
+use crate::sampling::{Candidate, HeadRow};
 mod prefix;
 pub(crate) use prefix::LogPool;
 use prefix::{DeltaLog, Recording};
@@ -554,8 +555,10 @@ struct FinalTail {
     norm_buf: *mut c_void,
     lm_head: *const NativeProjection,
     tokens: *mut u32,
+    candidates: *mut Candidate,
     hidden: *mut f32,
     pre_mixer: *mut f32,
+    top_k: u32,
     eps: f32,
     head_last_only: bool,
     need_hidden: bool,
@@ -576,6 +579,7 @@ pub(crate) struct CachedFinalBindings {
 pub(crate) enum FinalSpec<'a> {
     Cached {
         bindings: CachedFinalBindings,
+        top_k: usize,
         head_last_only: bool,
         need_hidden: bool,
         need_pre_mixer: bool,
@@ -586,6 +590,7 @@ pub(crate) enum FinalSpec<'a> {
         norm: std::borrow::Cow<'a, [f32]>,
         norm_buf: Option<&'a super::Packed>,
         lm_head: Option<Matrix<'a>>,
+        top_k: usize,
         head_last_only: bool,
         need_hidden: bool,
         need_pre_mixer: bool,
@@ -594,7 +599,7 @@ pub(crate) enum FinalSpec<'a> {
 
 pub(crate) struct FinalOut {
     pub hidden: Vec<Vec<f32>>,
-    pub tokens: Option<Vec<u32>>,
+    pub head: Option<Vec<HeadRow>>,
     pub pre_mixer: Vec<Vec<f32>>,
 }
 
@@ -665,8 +670,10 @@ pub(crate) fn final_mixer(gpu: &Linear, spec: &FinalSpec<'_>, streams: &[&[f32]]
         norm_buf: spec_norm_buf.map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
         lm_head: ptr::null(),
         tokens: ptr::null_mut(),
+        candidates: ptr::null_mut(),
         hidden: hidden.as_mut_ptr(),
         pre_mixer: ptr::null_mut(),
+        top_k: 0,
         eps,
         head_last_only: false,
         need_hidden: true,
@@ -1603,19 +1610,20 @@ impl State {
             }
             descriptors.push(item);
         }
-        // Prepare optional fused final mixer (+ optional greedy lm_head) when
+        // Prepare optional fused final mixer (+ optional reduced lm_head) when
         // every layer in this span is bound and final weights are GPU-packed.
         let tail_down;
         let tail_up;
         let mut tail_head = None;
         let mut tail_tokens = [0u32; MAX_ROUTED_ROWS];
+        let mut tail_candidates = Vec::new();
         let mut tail_head_count = 0usize;
         let mut tail_storage = None;
         let mut tail_need_hidden = true;
         let mut tail_need_pre_mixer = false;
         if work.len() == layers.len() {
             match final_spec.as_ref() {
-                Some(FinalSpec::Cached { bindings: b, head_last_only, need_hidden, need_pre_mixer })
+                Some(FinalSpec::Cached { bindings: b, top_k, head_last_only, need_hidden, need_pre_mixer })
                     if b.channels == channels && b.width == width =>
                 {
                     tail_down = b.down;
@@ -1643,6 +1651,8 @@ impl State {
                         norm_buf: b.norm_buf,
                         lm_head: tail_head.as_ref().map_or(ptr::null(), |p| p as *const _),
                         tokens: if tail_head.is_some() { tail_tokens.as_mut_ptr() } else { ptr::null_mut() },
+                        candidates: ptr::null_mut(),
+                        top_k: *top_k as u32,
                         hidden: scratch.tail_hidden.as_mut_ptr(),
                         pre_mixer: if tail_need_pre_mixer { scratch.tail_pre_mixer.as_mut_ptr() } else { ptr::null_mut() },
                         eps,
@@ -1652,7 +1662,7 @@ impl State {
                         head_completed: false,
                     });
                 }
-                Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, head_last_only, need_hidden, need_pre_mixer })
+                Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, top_k, head_last_only, need_hidden, need_pre_mixer })
                     if down.packed.is_some() && up.packed.is_some()
                         && norm.len() == channels && down.width == channels
                         && up.rows == channels && up.width == down.rows =>
@@ -1684,6 +1694,8 @@ impl State {
                         norm_buf: norm_buf.map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
                         lm_head: tail_head.as_ref().map_or(ptr::null(), |p| p as *const _),
                         tokens: if tail_head.is_some() { tail_tokens.as_mut_ptr() } else { ptr::null_mut() },
+                        candidates: ptr::null_mut(),
+                        top_k: *top_k as u32,
                         hidden: scratch.tail_hidden.as_mut_ptr(),
                         pre_mixer: if tail_need_pre_mixer { scratch.tail_pre_mixer.as_mut_ptr() } else { ptr::null_mut() },
                         eps,
@@ -1694,6 +1706,13 @@ impl State {
                     });
                 }
                 _ => {}
+            }
+        }
+        if let (Some(t), Some(head)) = (&mut tail_storage, &tail_head) {
+            if t.top_k > 0 {
+                t.top_k = t.top_k.min(head.rows as u32);
+                tail_candidates.resize(tail_head_count * t.top_k as usize, Candidate::default());
+                t.candidates = tail_candidates.as_mut_ptr();
             }
         }
         let tail_ptr = tail_storage.as_mut().map_or(ptr::null_mut(), |t| t as *mut FinalTail);
@@ -1833,16 +1852,23 @@ impl State {
             } else {
                 Vec::new()
             };
+            let head = t.head_completed.then(|| {
+                if t.top_k == 0 {
+                    tail_tokens[..tail_head_count].iter().copied().map(HeadRow::Greedy).collect()
+                } else {
+                    let vocab = tail_head.as_ref().expect("completed head").rows;
+                    tail_candidates.chunks_exact(t.top_k as usize).map(|r| HeadRow::TopK(r.to_vec(), vocab)).collect()
+                }
+            });
             if t.head_completed && !tail_need_hidden {
-                return Some(FinalOut { hidden: Vec::new(), tokens: Some(tail_tokens[..tail_head_count].to_vec()), pre_mixer });
+                return Some(FinalOut { hidden: Vec::new(), head, pre_mixer });
             }
             let th = &scratch.tail_hidden[..streams.len() * width];
             if !all_finite(th) {
                 return None;
             }
             let hidden = th.chunks_exact(width).map(|c| c.to_vec()).collect();
-            let tokens = t.head_completed.then(|| tail_tokens[..tail_head_count].to_vec());
-            Some(FinalOut { hidden, tokens, pre_mixer })
+            Some(FinalOut { hidden, head, pre_mixer })
         });
         Ok((advanced, rows, final_out))
     }

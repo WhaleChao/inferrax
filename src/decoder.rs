@@ -4,8 +4,9 @@ use crate::{
     inkling2::{Inkling2, Inkling2PromptSnap},
     mistral5::{Mistral5, Mistral5PromptSnap},
     muse_glimmer::{MuseGlimmer, MuseGlimmerPromptSnap},
-    qwen4::{Qwen4, Qwen4PromptSnap},
+    qwen4::{Head, Qwen4, Qwen4PromptSnap},
     qwen35::{Qwen35, Qwen35PromptSnap},
+    sampling::{HeadRow, TokenSelector},
     vision::PromptMultimodal,
 };
 use std::sync::Arc;
@@ -81,6 +82,27 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
     let start = first * LANES;
     let offset = logits[start..].iter().position(|&v| v == best).expect("finite maximum exists");
     Ok((start + offset) as u32)
+}
+
+/// Follow the target's choices from the root of a draft tree. Returns the accepted
+/// node indices (root included) and the emitted tokens, one per accepted node.
+fn walk_tree(
+    tokens: &[u32],
+    parents: &[i8],
+    mut target: impl FnMut(usize) -> Result<u32, String>,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let mut path = vec![0u32];
+    let mut emitted = Vec::with_capacity(tokens.len());
+    let mut cur = 0usize;
+    loop {
+        let pred = target(cur)?;
+        emitted.push(pred);
+        let Some(child) = (cur + 1..tokens.len()).find(|&j| parents[j] as usize == cur && tokens[j] == pred) else {
+            return Ok((path, emitted));
+        };
+        path.push(child as u32);
+        cur = child;
+    }
 }
 
 enum State {
@@ -472,7 +494,70 @@ impl Decoder<'_> {
         if tokens.len() == 1 {
             return self.greedy(tokens).map(|id| vec![id]);
         }
-        self.verify_tree_capturing(tokens, parents, None).map(|(ids, _, _, _)| ids)
+        self.verify_tree_capturing(tokens, parents, None, None).map(|(ids, _, _, _)| ids)
+    }
+
+    /// Process one known input and choose its successor.
+    fn step_one(
+        &mut self,
+        token: u32,
+        capture_layers: Option<&[usize]>,
+        selector: Option<&mut TokenSelector>,
+    ) -> Result<(u32, Vec<Vec<f32>>), String> {
+        let mut selector = selector.filter(|s| s.needs_logits());
+        let c = self.checkpoint;
+        let (end, hidden, captured, pre_tok) = if selector.is_some() && matches!(self.state, State::Qwen4(_)) {
+            Self::qwen4_chunks_capturing(c, &mut [(self, &[token])], capture_layers, &[false], usize::MAX,
+                &mut [selector.as_deref_mut()]).pop().ok_or("missing Qwen4 row")??
+        } else {
+            self.forward_chunk_capturing(&[token], capture_layers, selector.is_none())?
+        };
+        let id = match (selector, pre_tok) {
+            (_, Some(id)) => id,
+            (Some(selector), None) => {
+                let row = c.sample_head(self.head(), self.vocab, &[&hidden], selector.gpu_k())?
+                    .pop().ok_or("missing head output")?;
+                row.pick(Some(selector))?
+            }
+            (None, None) => c.greedy_head(self.head(), self.vocab, &[&hidden])?
+                .pop().ok_or("missing greedy head output")?,
+        };
+        self.finish_advance(end);
+        Ok((id, captured))
+    }
+
+    /// Whether ordinary chunks return the final hidden row, so rows can share one
+    /// vocabulary projection. The other engines run their head internally.
+    pub(crate) fn returns_hidden(&self) -> bool {
+        !matches!(self.state, State::DeepSeek(_) | State::Inkling2(_) | State::MuseGlimmer(_))
+    }
+
+    /// Process a chunk and return its last vocabulary logits, for engines that run
+    /// their head internally. The caller finishes with `finish_advance`.
+    pub(crate) fn logits_capturing(
+        &mut self,
+        tokens: &[u32],
+        capture_layers: Option<&[usize]>,
+    ) -> Result<(usize, Vec<f32>, Vec<Vec<f32>>), String> {
+        let end = self.begin_chunk(tokens)?;
+        let start = end - tokens.len();
+        let c = self.checkpoint;
+        let (logits, captured) = match &mut self.state {
+            State::DeepSeek(s) => (s.forward_tokens(c, tokens, start, true, false)?.0, Vec::new()),
+            State::Inkling2(s) => {
+                let (logits, _, captured) = s.forward_tokens_capturing(c, tokens, start, true, true, capture_layers)?;
+                (logits, captured)
+            }
+            State::MuseGlimmer(s) => {
+                let (logits, _, captured) = s.forward_tokens_capturing(c, tokens, start, true, false, capture_layers)?;
+                (logits, captured)
+            }
+            _ => return Err("this engine returns hidden rows instead of logits".into()),
+        };
+        if logits.len() != self.vocab {
+            return Err(format!("invalid logits at position {}", end - 1));
+        }
+        Ok((end, logits, captured))
     }
 
     pub(crate) fn verify_tree_capturing(
@@ -480,18 +565,20 @@ impl Decoder<'_> {
         tokens: &[u32],
         parents: &[i8],
         capture_layers: Option<&[usize]>,
+        selector: Option<&mut TokenSelector>,
     ) -> Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String> {
         if tokens.len() != parents.len() || !(2..=Qwen4::BATCH_ROWS).contains(&tokens.len()) {
             return Err("invalid speculative tree window".into());
         }
         let c = self.checkpoint;
+        let sampled = selector.as_ref().is_some_and(|s| s.needs_logits());
         if matches!(self.state, State::Inkling2(_)) {
             let end = self.begin_chunk(tokens)?;
             let start = end - tokens.len();
             let submitted = tokens.len() - 1;
             let State::Inkling2(s) = &mut self.state else { unreachable!() };
             let (ids, replayed, captured) =
-                s.verify_tree_capturing(c, tokens, parents, start, capture_layers)?;
+                s.verify_tree_capturing(c, tokens, parents, start, capture_layers, selector)?;
             self.finish_advance(start + ids.len());
             return Ok((ids, submitted, replayed, captured));
         }
@@ -501,7 +588,7 @@ impl Decoder<'_> {
             let submitted = tokens.len() - 1;
             let State::MuseGlimmer(s) = &mut self.state else { unreachable!() };
             let (ids, replayed, captured) =
-                s.verify_tree_capturing(c, tokens, parents, start, capture_layers)?;
+                s.verify_tree_capturing(c, tokens, parents, start, capture_layers, selector)?;
             self.finish_advance(start + ids.len());
             return Ok((ids, submitted, replayed, captured));
         }
@@ -517,78 +604,56 @@ impl Decoder<'_> {
             snap
         };
         let Some(snapshot) = snapshot else {
-            let (end1, h1, cap1, pre1) = self.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
-            let id = match pre1 {
-                Some(tok) => tok,
-                None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
-            };
-            self.finish_advance(end1);
-            return Ok((vec![id], 0, 0, cap1));
+            let (id, cap) = self.step_one(tokens[0], capture_layers, selector)?;
+            return Ok((vec![id], 0, 0, cap));
         };
         if !snapshot.recorded {
             self.restore(start, snapshot);
-            let (end1, h1, cap1, pre1) = self.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
-            let id = match pre1 {
-                Some(tok) => tok,
-                None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
-            };
-            self.finish_advance(end1);
-            return Ok((vec![id], 0, 0, cap1));
+            let (id, cap) = self.step_one(tokens[0], capture_layers, selector)?;
+            return Ok((vec![id], 0, 0, cap));
         }
         let submitted = tokens.len() - 1;
         let out_res = {
             let State::Qwen4(s) = &mut self.state else { unreachable!() };
-            s.forward_tree_capturing(c, tokens, &tree, start, capture_layers, Some((&head, false)))
+            let k = if sampled { selector.as_deref().and_then(TokenSelector::gpu_k) } else { Some(0) };
+            s.forward_tree_capturing(c, tokens, &tree, start, capture_layers, Head::for_rows(&head, false, [k]))
         };
         let mut captured = Vec::new();
-        let target_ids: Result<Vec<u32>, String> = match out_res {
+        // A bad suffix can trigger a retry of the known input. Commit the RNG
+        // only if the speculative walk succeeds, never twice for that input.
+        let mut trial = selector.as_deref().filter(|_| sampled).cloned();
+        let walked = match out_res {
             Ok(Some(out)) => {
                 captured = out.captured;
-                if let Some(toks) = out.greedy {
-                    Ok(toks)
-                } else {
-                    let refs: Vec<&[f32]> = out.hidden.iter().map(Vec::as_slice).collect();
-                    let mut ids = Vec::with_capacity(refs.len());
-                    for tile in refs.chunks((4_194_304 / vocab).min(Qwen4::BATCH_ROWS)) {
-                        ids.extend(c.greedy_head(&head, vocab, tile)?);
+                let rows = match (out.head, trial.as_ref()) {
+                    (Some(rows), _) => Ok(rows),
+                    (None, Some(s)) => c.sample_head(&head, vocab, &out.hidden, s.gpu_k()),
+                    (None, None) => {
+                        let refs: Vec<&[f32]> = out.hidden.iter().map(Vec::as_slice).collect();
+                        refs.chunks((4_194_304 / vocab).min(Qwen4::BATCH_ROWS))
+                            .map(|tile| c.greedy_head(&head, vocab, tile))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(|tiles| tiles.into_iter().flatten().map(HeadRow::Greedy).collect())
                     }
-                    Ok(ids)
-                }
+                };
+                rows.and_then(|rows| {
+                    if rows.len() != tokens.len() { return Err("incomplete tree verification".into()); }
+                    walk_tree(tokens, parents, |i| rows[i].pick(trial.as_mut()))
+                })
             }
             Ok(None) => Err("tree verification unsupported on current state".into()),
             Err(e) => Err(e),
         };
-        let target_ids = match target_ids {
-            Ok(ids) if ids.len() == tokens.len() => ids,
-            _ => {
+        let (path, emitted) = match walked {
+            Ok(walked) => walked,
+            Err(_) => {
                 self.restore(start, snapshot);
-                let (end1, h1, cap1, pre1) = self.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
-                let id = match pre1 {
-                    Some(tok) => tok,
-                    None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
-                };
-                self.finish_advance(end1);
-                return Ok((vec![id], submitted, 1, cap1));
+                let (id, cap) = self.step_one(tokens[0], capture_layers, selector)?;
+                return Ok((vec![id], submitted, 1, cap));
             }
         };
-        // Walk from root (node 0) following target greedy predictions along tree edges.
-        let mut path: Vec<u32> = Vec::with_capacity(tokens.len());
-        let mut emitted: Vec<u32> = Vec::with_capacity(tokens.len());
-        let mut accepted_inputs: Vec<u32> = Vec::with_capacity(tokens.len());
-        let mut cur = 0usize;
-        path.push(0);
-        accepted_inputs.push(tokens[0]);
-        loop {
-            let pred = target_ids[cur];
-            emitted.push(pred);
-            if let Some(child) = (cur + 1..tokens.len()).find(|&j| parents[j] as usize == cur && tokens[j] == pred) {
-                path.push(child as u32);
-                accepted_inputs.push(tokens[child]);
-                cur = child;
-            } else {
-                break;
-            }
-        }
+        if let (Some(dst), Some(src)) = (selector, trial) { *dst = src; }
+        let accepted_inputs: Vec<u32> = path.iter().map(|&i| tokens[i as usize]).collect();
         let path_captured = if capture_layers.is_some() && captured.len() == tokens.len() {
             path.iter().map(|&idx| std::mem::take(&mut captured[idx as usize])).collect()
         } else {
@@ -671,7 +736,8 @@ impl Decoder<'_> {
     // Snapshot only mutable histories; weights and the expert cache stay shared.
     // Report submitted drafts and inputs actually replayed, not just rejected tokens.
     pub(crate) fn verify_chunks(rows: &mut [(&mut Self, &[u32])]) -> Vec<Result<(Vec<u32>, usize, usize), String>> {
-        Self::verify_chunks_capturing(rows, None)
+        let mut greedy: Vec<Option<TokenSelector>> = rows.iter().map(|_| None).collect();
+        Self::verify_chunks_capturing(rows, None, &mut greedy)
             .into_iter()
             .map(|r| r.map(|(ids, sub, rep, _)| (ids, sub, rep)))
             .collect()
@@ -680,11 +746,16 @@ impl Decoder<'_> {
     pub(crate) fn verify_chunks_capturing(
         rows: &mut [(&mut Self, &[u32])],
         capture_layers: Option<&[usize]>,
+        selectors: &mut [Option<TokenSelector>],
     ) -> Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let c = first.checkpoint;
+        let sampled: Vec<bool> = selectors.iter().map(|s| s.as_ref().is_some_and(TokenSelector::needs_logits)).collect();
+        if sampled.len() != rows.len() {
+            return vec![Err("verification needs one selector per window".into()); rows.len()];
+        }
         if matches!(first.state, State::DeepSeek(_)) {
-            return rows.iter_mut().map(|(decoder, tokens)| {
+            return rows.iter_mut().zip(selectors.iter_mut()).map(|((decoder, tokens), selector)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
                     return Err("mixed verification checkpoints".into());
                 }
@@ -694,7 +765,7 @@ impl Decoder<'_> {
                 let State::DeepSeek(s) = &mut decoder.state else {
                     return Err("mixed verification model types".into());
                 };
-                let (ids, replayed) = s.verify_greedy(c, tokens, start)?;
+                let (ids, replayed) = s.verify(c, tokens, start, selector.as_mut())?;
                 decoder.finish_advance(start + ids.len());
                 Ok((ids, submitted, replayed, Vec::new()))
             }).collect();
@@ -720,6 +791,7 @@ impl Decoder<'_> {
                         end_idx += 1;
                     }
                     let slice = &mut rows[offset..end_idx];
+                    let slice_selectors = &mut selectors[offset..end_idx];
                     if slice.len() >= 2 && sum <= crate::inkling2::MAX_BATCH_TOKENS {
                         let mut starts = Vec::with_capacity(slice.len());
                         let mut submitted = Vec::with_capacity(slice.len());
@@ -748,6 +820,7 @@ impl Decoder<'_> {
                                 capture_layers,
                                 true,
                                 true,
+                                slice_selectors,
                             ) {
                                 Ok(Some((all_ids, mut all_caps))) => {
                                     for (i, (decoder, tokens)) in slice.iter_mut().enumerate() {
@@ -783,25 +856,25 @@ impl Decoder<'_> {
                                 }
                             }
                         }
-                        for ((decoder, tokens), st) in slice.iter_mut().zip(starts) {
+                        for (((decoder, tokens), st), selector) in slice.iter_mut().zip(starts).zip(slice_selectors.iter_mut()) {
                             let res = st.and_then(|start| {
                                 let submitted = tokens.len() - 1;
                                 let State::Inkling2(s) = &mut decoder.state else { unreachable!() };
                                 let (ids, replayed, captured) =
-                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                    s.verify_capturing(c, tokens, start, capture_layers, selector.as_mut())?;
                                 decoder.finish_advance(start + ids.len());
                                 Ok((ids, submitted, replayed, captured))
                             });
                             out.push(res);
                         }
                     } else {
-                        for (decoder, tokens) in slice.iter_mut() {
+                        for ((decoder, tokens), selector) in slice.iter_mut().zip(slice_selectors.iter_mut()) {
                             let res = decoder.begin_chunk(tokens).and_then(|end| {
                                 let start = end - tokens.len();
                                 let submitted = tokens.len() - 1;
                                 let State::Inkling2(s) = &mut decoder.state else { unreachable!() };
                                 let (ids, replayed, captured) =
-                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                    s.verify_capturing(c, tokens, start, capture_layers, selector.as_mut())?;
                                 decoder.finish_advance(start + ids.len());
                                 Ok((ids, submitted, replayed, captured))
                             });
@@ -812,7 +885,7 @@ impl Decoder<'_> {
                 }
                 return out;
             }
-            return rows.iter_mut().map(|(decoder, tokens)| {
+            return rows.iter_mut().zip(selectors.iter_mut()).map(|((decoder, tokens), selector)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
                     return Err("mixed verification checkpoints".into());
                 }
@@ -823,7 +896,7 @@ impl Decoder<'_> {
                     return Err("mixed verification model types".into());
                 };
                 let (ids, replayed, captured) =
-                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                    s.verify_capturing(c, tokens, start, capture_layers, selector.as_mut())?;
                 decoder.finish_advance(start + ids.len());
                 Ok((ids, submitted, replayed, captured))
             }).collect();
@@ -849,6 +922,7 @@ impl Decoder<'_> {
                         end_idx += 1;
                     }
                     let slice = &mut rows[offset..end_idx];
+                    let slice_selectors = &mut selectors[offset..end_idx];
                     if slice.len() >= 2 && sum <= crate::muse_glimmer::MAX_BATCH_TOKENS {
                         let mut starts = Vec::with_capacity(slice.len());
                         let mut submitted = Vec::with_capacity(slice.len());
@@ -871,7 +945,7 @@ impl Decoder<'_> {
                                 let State::MuseGlimmer(mg) = &mut decoder.state else { unreachable!() };
                                 batch_rows.push((mg, *tokens, *st.as_ref().unwrap()));
                             }
-                            match MuseGlimmer::forward_batch_capturing(c, &mut batch_rows, capture_layers, true) {
+                            match MuseGlimmer::forward_batch_capturing(c, &mut batch_rows, capture_layers, true, slice_selectors) {
                                 Ok((all_ids, mut all_caps)) => {
                                     for (i, (decoder, tokens)) in slice.iter_mut().enumerate() {
                                         let start = *starts[i].as_ref().unwrap();
@@ -901,25 +975,25 @@ impl Decoder<'_> {
                                 }
                             }
                         }
-                        for ((decoder, tokens), st) in slice.iter_mut().zip(starts) {
+                        for (((decoder, tokens), st), selector) in slice.iter_mut().zip(starts).zip(slice_selectors.iter_mut()) {
                             let res = st.and_then(|start| {
                                 let submitted = tokens.len() - 1;
                                 let State::MuseGlimmer(s) = &mut decoder.state else { unreachable!() };
                                 let (ids, replayed, captured) =
-                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                    s.verify_capturing(c, tokens, start, capture_layers, selector.as_mut())?;
                                 decoder.finish_advance(start + ids.len());
                                 Ok((ids, submitted, replayed, captured))
                             });
                             out.push(res);
                         }
                     } else {
-                        for (decoder, tokens) in slice.iter_mut() {
+                        for ((decoder, tokens), selector) in slice.iter_mut().zip(slice_selectors.iter_mut()) {
                             let res = decoder.begin_chunk(tokens).and_then(|end| {
                                 let start = end - tokens.len();
                                 let submitted = tokens.len() - 1;
                                 let State::MuseGlimmer(s) = &mut decoder.state else { unreachable!() };
                                 let (ids, replayed, captured) =
-                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                    s.verify_capturing(c, tokens, start, capture_layers, selector.as_mut())?;
                                 decoder.finish_advance(start + ids.len());
                                 Ok((ids, submitted, replayed, captured))
                             });
@@ -930,7 +1004,7 @@ impl Decoder<'_> {
                 }
                 return out;
             }
-            return rows.iter_mut().map(|(decoder, tokens)| {
+            return rows.iter_mut().zip(selectors.iter_mut()).map(|((decoder, tokens), selector)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
                     return Err("mixed verification checkpoints".into());
                 }
@@ -941,16 +1015,17 @@ impl Decoder<'_> {
                     return Err("mixed verification model types".into());
                 };
                 let (ids, replayed, captured) =
-                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                    s.verify_capturing(c, tokens, start, capture_layers, selector.as_mut())?;
                 decoder.finish_advance(start + ids.len());
                 Ok((ids, submitted, replayed, captured))
             }).collect();
         }
         if matches!(first.state, State::Mistral5(_)) {
+            let vocab = first.vocab;
             if rows.len() == 1
                 || !rows.iter().all(|(d, _)| std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::Mistral5(_)))
             {
-                return rows.iter_mut().map(|(decoder, tokens)| {
+                return rows.iter_mut().zip(selectors.iter_mut()).map(|((decoder, tokens), selector)| {
                     if !std::ptr::eq(decoder.checkpoint, c) {
                         return Err("mixed verification checkpoints".into());
                     }
@@ -960,7 +1035,7 @@ impl Decoder<'_> {
                     let State::Mistral5(s) = &mut decoder.state else {
                         return Err("mixed verification model types".into());
                     };
-                    let (ids, replayed) = s.verify_greedy_mtp(c, tokens, start)?;
+                    let (ids, replayed) = s.verify_mtp(c, tokens, start, vocab, selector.as_mut())?;
                     decoder.finish_advance(start + ids.len());
                     Ok((ids, submitted, replayed, Vec::new()))
                 }).collect();
@@ -972,16 +1047,19 @@ impl Decoder<'_> {
                     Ok((end - tokens.len(), tokens.len() - 1))
                 })
                 .collect();
-            let mut active: Vec<(&mut crate::mistral5::Mistral5, &[u32], usize)> = Vec::with_capacity(rows.len());
+            let mut active: Vec<(&mut crate::mistral5::Mistral5, &[u32], usize, Option<&mut TokenSelector>)> =
+                Vec::with_capacity(rows.len());
             let mut active_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(rows.len());
-            for (idx, ((decoder, tokens), m)) in rows.iter_mut().zip(&meta).enumerate() {
+            for (idx, (((decoder, tokens), m), selector)) in
+                rows.iter_mut().zip(&meta).zip(selectors.iter_mut()).enumerate()
+            {
                 if let Ok((start, submitted)) = *m {
                     let State::Mistral5(s) = &mut decoder.state else { unreachable!() };
-                    active.push((s, *tokens, start));
+                    active.push((s, *tokens, start, selector.as_mut()));
                     active_meta.push((idx, start, submitted));
                 }
             }
-            let batch_out = crate::mistral5::Mistral5::verify_greedy_mtp_batch(c, &mut active);
+            let batch_out = crate::mistral5::Mistral5::verify_mtp_batch(c, &mut active, vocab);
             drop(active);
             let mut results: Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> = meta
                 .drain(..)
@@ -1021,10 +1099,14 @@ impl Decoder<'_> {
             let State::Qwen4(s) = &mut d.state else { unreachable!() };
             Some((s, *x, end - x.len(), d.multimodal.as_deref()))
         }).collect();
-        let hidden = Qwen4::forward_batch_capturing(c, &mut active, capture_layers, Some((&head, false)));
-        let inputs: Vec<_> = hidden.iter().filter_map(|r| {
+        let reductions: Vec<_> = saved.iter().zip(&sampled).zip(selectors.iter())
+            .filter(|((saved, _), _)| matches!(saved, Ok((_, Some(_)))))
+            .map(|((_, &sampled), s)| if sampled { s.as_ref().and_then(TokenSelector::gpu_k) } else { Some(0) }).collect();
+        let plan = Head::for_rows(&head, false, reductions.iter().copied());
+        let hidden = Qwen4::forward_batch_capturing(c, &mut active, capture_layers, plan);
+        let inputs: Vec<_> = hidden.iter().zip(&reductions).filter_map(|(r, &k)| {
             let out = r.as_ref().ok()?;
-            out.greedy.is_none().then_some(&out.hidden)
+            (k == Some(0) && out.head.is_none()).then_some(&out.hidden)
         }).flatten().map(Vec::as_slice).collect();
         let mut projected = Vec::new();
         for tile in inputs.chunks((4_194_304 / vocab).min(Qwen4::BATCH_ROWS)) {
@@ -1035,18 +1117,13 @@ impl Decoder<'_> {
         }
         let mut projected = projected.as_slice();
         let mut hidden = hidden.into_iter();
-        rows.iter_mut().zip(saved).map(|((decoder, tokens), saved)| {
+        rows.iter_mut().zip(saved).zip(selectors).zip(sampled).map(|((((decoder, tokens), saved), selector), sampled)| {
             let (end, snapshot) = saved?;
             let Some(snapshot) = snapshot else {
                 // Reservation failed before any history was changed. Do not
                 // count proposals skipped here as rejections or replay work.
-                let (end1, h1, cap1, pre1) = decoder.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
-                let id = match pre1 {
-                    Some(tok) => tok,
-                    None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
-                };
-                decoder.finish_advance(end1);
-                return Ok((vec![id], 0, 0, cap1));
+                let (id, cap) = decoder.step_one(tokens[0], capture_layers, selector.as_mut())?;
+                return Ok((vec![id], 0, 0, cap));
             };
             let submitted = tokens.len() - 1;
             let result = hidden.next().expect("one mixer result per active window");
@@ -1055,8 +1132,20 @@ impl Decoder<'_> {
             let ids = result.and_then(|out| {
                 captured = out.captured;
                 pre_mixer = out.pre_mixer;
-                if let Some(toks) = out.greedy {
-                    return Ok(toks);
+                if let Some(s) = selector.as_mut().filter(|_| sampled) {
+                    let k = s.gpu_k();
+                    let rows = match out.head.filter(|_| k.is_some()) {
+                        Some(rows) => rows,
+                        None => c.sample_head(&head, vocab, &out.hidden, k)?,
+                    };
+                    if rows.len() != tokens.len() { return Err("incomplete sampled verification".into()); }
+                    let mut trial = s.clone();
+                    let ids = trial.pick_window(&rows, tokens)?;
+                    *s = trial;
+                    return Ok(ids);
+                }
+                if let Some(rows) = out.head {
+                    return rows.iter().map(|row| row.pick(None)).collect();
                 }
                 // Consume the entire window even if an early logit row failed.
                 let (window, rest) = projected.split_at(out.hidden.len());
@@ -1065,18 +1154,14 @@ impl Decoder<'_> {
             });
             let start = end - tokens.len();
             let mut ids = match ids {
-                Ok(ids) if ids.len() == tokens.len() => ids,
+                // A sampled window already stops at its first mismatch.
+                Ok(ids) if ids.len() == tokens.len() || (sampled && !ids.is_empty()) => ids,
                 _ => {
                     // A bad speculative suffix must not fail a valid pending
                     // input. Restore before retrying only that known input.
                     decoder.restore(start, snapshot);
-                    let (end1, h1, cap1, pre1) = decoder.forward_chunk_capturing(&tokens[..1], capture_layers, true)?;
-                    let id = match pre1 {
-                        Some(tok) => tok,
-                        None => c.greedy_head(&head, vocab, &[&h1])?.pop().ok_or("missing greedy head output")?,
-                    };
-                    decoder.finish_advance(end1);
-                    return Ok((vec![id], submitted, 1, cap1));
+                    let (id, cap) = decoder.step_one(tokens[0], capture_layers, selector.as_mut())?;
+                    return Ok((vec![id], submitted, 1, cap));
                 }
             };
             let accepted = ids.iter().zip(&tokens[1..]).take_while(|(a, b)| a == b).count();
@@ -1199,6 +1284,7 @@ impl Decoder<'_> {
                 capture_layers,
                 &[emit_greedy],
                 usize::MAX,
+                &mut [],
             )
                 .pop().ok_or("missing Qwen4 row")?;
         }
@@ -1259,6 +1345,7 @@ impl Decoder<'_> {
         capture_layers: Option<&[usize]>,
         emits: &[bool],
         capture_history: usize,
+        selectors: &mut [Option<&mut TokenSelector>],
     ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>>
     {
         let Some((first, _)) = rows.first() else { return Vec::new() };
@@ -1311,6 +1398,7 @@ impl Decoder<'_> {
                             capture_layers,
                             any_emit,
                             false,
+                            &mut [],
                         ) {
                             Ok(Some((all_ids, mut all_caps))) => {
                                 for (i, end_r) in ends.into_iter().enumerate() {
@@ -1399,6 +1487,7 @@ impl Decoder<'_> {
                             &mut batch_rows,
                             capture_layers,
                             any_emit,
+                            &mut [],
                         ) {
                             Ok((all_ids, mut all_caps)) => {
                                 for (i, end_r) in ends.into_iter().enumerate() {
@@ -1455,14 +1544,14 @@ impl Decoder<'_> {
         {
             return Self::qwen35_chunks(checkpoint, rows, emits);
         }
-        if (rows.len() == 1 && capture_layers.is_none()) || !rows.iter().all(|(decoder, _)| {
+        if !rows.iter().all(|(decoder, _)| {
             std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Qwen4(_))
         }) {
             return rows.iter_mut().zip(emits).map(|((decoder, tokens), &emit)| {
                 decoder.forward_chunk_capturing(tokens, capture_layers, emit)
             }).collect();
         }
-        Self::qwen4_chunks_capturing(checkpoint, rows, capture_layers, emits, capture_history)
+        Self::qwen4_chunks_capturing(checkpoint, rows, capture_layers, emits, capture_history, selectors)
     }
 
     fn mistral5_chunks(
@@ -1546,6 +1635,7 @@ impl Decoder<'_> {
         capture_layers: Option<&[usize]>,
         emits: &[bool],
         capture_history: usize,
+        selectors: &mut [Option<&mut TokenSelector>],
     ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>>
     {
         // Fast layer-major Metal 4.1 NAX prefill path for single long prompts (>= 64 tokens).
@@ -1564,7 +1654,13 @@ impl Decoder<'_> {
                 Ok(Some(out)) => {
                     // Pad skipped_capture prefix with empty sentinels? No: Scheduler checks
                     // captured.len() vs advanced and calls skip_context(advanced - captured.len()).
-                    return vec![Ok((end, out.hidden, out.captured, None))];
+                    let token = selectors.first_mut().and_then(Option::as_deref_mut)
+                        .filter(|s| s.gpu_k().is_some()).map(|s| {
+                            let row = checkpoint.sample_head(decoder.head(), decoder.vocab, &[&out.hidden], s.gpu_k())?
+                                .pop().ok_or("missing prefill head output")?;
+                            row.pick(Some(s))
+                        }).transpose();
+                    return vec![token.map(|id| (end, out.hidden, out.captured, id))];
                 }
                 Ok(None) => {
                     // Restore position before falling through to the standard routed_span path.
@@ -1574,6 +1670,7 @@ impl Decoder<'_> {
             }
         }
         let head = rows[0].0.head().to_owned();
+        let vocab = rows[0].0.vocab;
         let mut results: Vec<_> = rows.iter_mut().map(|(decoder, tokens)| {
             decoder.begin_chunk(tokens).map(|end| (end, Vec::new(), Vec::new(), None))
         }).collect();
@@ -1585,23 +1682,24 @@ impl Decoder<'_> {
             let mut active = Vec::new();
             let mut active_tokens: Vec<&[u32]> = Vec::new();
             let mut destinations = Vec::new();
-            let mut all_final_emit = true;
             let row_cap = if rows.len() == 1 { Qwen4::BATCH_ROWS } else { Qwen4::BATCH_TOKENS };
-            for ((((decoder, _), tokens), result), &emit) in rows.iter_mut().zip(&mut pending).zip(&mut results).zip(emits) {
+            for (i, ((((decoder, _), tokens), result), &emit)) in rows.iter_mut().zip(&mut pending).zip(&mut results).zip(emits).enumerate() {
                 let Ok((end, _, _, _)) = &*result else { continue };
                 if tokens.is_empty() { continue; }
                 let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
                 let (span, rest) = tokens.split_at(remaining.min(row_cap).min(tokens.len()));
-                if !emit || !rest.is_empty() { all_final_emit = false; }
+                let k = if !rest.is_empty() { None } else if emit { Some(0) } else {
+                    selectors.get(i).and_then(Option::as_deref).and_then(TokenSelector::gpu_k)
+                };
                 active.push((state, span, *end - tokens.len(), decoder.multimodal.as_deref()));
                 active_tokens.push(span);
-                destinations.push(result);
+                destinations.push((i, k, result));
                 *tokens = rest;
                 remaining -= span.len();
                 if remaining == 0 || active.len() == 8 { break; }
             }
             if active.is_empty() { break; }
-            let greedy_head = all_final_emit.then_some((head.as_str(), true));
+            let plan = Head::for_rows(&head, true, destinations.iter().map(|&(_, k, _)| k));
             // Only a single prompt has a common cutoff for every active row.
             // The scheduler advances missing rows with Session::skip_context.
             let taps = if pending.len() == 1 {
@@ -1609,13 +1707,22 @@ impl Decoder<'_> {
             } else {
                 capture_layers
             };
-            let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, taps, greedy_head);
-            for (((state, _, span_start, mm), span), (result, output)) in active.into_iter().zip(active_tokens).zip(destinations.into_iter().zip(outputs)) {
+            let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, taps, plan);
+            for (((state, _, span_start, mm), span), ((i, k, result), output)) in active.into_iter().zip(active_tokens).zip(destinations.into_iter().zip(outputs)) {
                 match output {
                     Ok(mut out) => if let Ok((_, slot, cap_slot, tok_slot)) = result {
                         state.observe_mtp(span, &out.pre_mixer, span.len(), span_start, mm);
-                        if let Some(mut toks) = out.greedy {
-                            *tok_slot = toks.pop();
+                        if let Some(k) = k {
+                            let row = match out.head.and_then(|mut r| r.pop()) {
+                                Some(row) => Ok(Some(row)),
+                                None if k > 0 => checkpoint.sample_head(&head, vocab, &out.hidden[out.hidden.len().saturating_sub(1)..], Some(k))
+                                    .map(|mut rows| rows.pop()),
+                                None => Ok(None),
+                            };
+                            match row.and_then(|r| r.map(|r| r.pick(selectors.get_mut(i).and_then(Option::as_deref_mut))).transpose()) {
+                                Ok(tok) => *tok_slot = tok,
+                                Err(e) => { *result = Err(e); continue; }
+                            }
                         }
                         if let Some(h) = out.hidden.pop() {
                             *slot = h;

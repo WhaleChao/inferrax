@@ -1484,7 +1484,11 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 size_t width_bytes = layers[i].jobs[0].layout.cols * sizeof(float);
                 tail->completed = true;
                 bool head_ok = false;
-                if (tail_has_head) {
+                if (tail_has_head && tail->top_k) {
+                    // A nonfinite sorts first. Rust rejects it per row, not per batch.
+                    memcpy(tail->candidates, storage + tail_winners, tail_head_count * tail->top_k * sizeof(Candidate));
+                    tail->head_completed = head_ok = true;
+                } else if (tail_has_head) {
                     typedef struct { uint32_t score, id; } Winner;
                     const Winner *winners = (const Winner *)(storage + tail_winners);
                     uint32_t vocab = (uint32_t)tail->lm_head->rows;

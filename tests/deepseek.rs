@@ -14,6 +14,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod support;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fresh_dir(tag: &str) -> PathBuf {
@@ -1514,6 +1516,21 @@ fn deepseek_v41_scheduler_mtp_survives_evictions_and_uses_full_cap() {
         verify_ticks >= 6,
         "test must run enough verify ticks to drive EWMA below 0.40 without clamping (got {verify_ticks})"
     );
+
+    // Sampled requests draft too, and drafting must not change what they sample.
+    let prompts = [vec![4u32, 11, 19, 27, 35, 42, 7, 15], vec![9u32, 3, 22, 40, 8]];
+    for n in [1, 2] {
+        support::assert_drafting_keeps_samples(&format!("deepseek x{n}"), true, &prompts[..n], max_new, |drafting| {
+            let options = SchedulerOptions {
+                max_sequences: n,
+                token_budget: 256,
+                lookahead: if drafting { lookahead } else { 0 },
+                max_model_len: Some(128),
+                prefix_cache_entries: 0,
+            };
+            Scheduler::with_options(&c, None, options).unwrap()
+        });
+    }
 
     // Also verify `recommended_cache_budgets` reflects `set_target_quant(Some(MxFp8))`.
     let mut c_bud = unsafe { Checkpoint::open(&dir) }.expect("open v41 budget");

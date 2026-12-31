@@ -2353,8 +2353,10 @@ bool emlx_ds_v41_forward(
             if (run_head && end_layer == m->n_layers) {
                 if (emit_greedy && out_greedy_ids) {
                     memcpy(out_greedy_ids, st->s_out_ids.contents, (size_t)count * sizeof(uint32_t));
-                } else if (!emit_greedy && out_logits) {
-                    memcpy(out_logits, st->s_logits.contents, (size_t)m->vocab * sizeof(float));
+                }
+                if (out_logits) {
+                    // Every row when verifying a sampled draft, otherwise only the last.
+                    memcpy(out_logits, st->s_logits.contents, (size_t)(emit_greedy ? count : 1u) * m->vocab * sizeof(float));
                 }
             }
         }

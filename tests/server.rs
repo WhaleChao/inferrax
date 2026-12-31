@@ -266,6 +266,22 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     assert_eq!(v["object"], "text_completion");
     assert_eq!(v["usage"]["completion_tokens"], 2);
 
+    // Sampling fields take effect: seeds repeat and vary, and invalid values are rejected.
+    let sampled = |extra: Value| {
+        let mut req = json!({"model": "test-model", "prompt": "hello", "max_tokens": 12});
+        req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (st, _, body) = http_call(addr, "POST", "/v1/completions", Some(&req.to_string()));
+        let v: Value = serde_json::from_str(&body).unwrap();
+        (st, v["choices"][0]["text"].as_str().unwrap_or_default().to_owned())
+    };
+    let hot = |seed: u64| sampled(json!({"temperature": 5, "seed": seed}));
+    assert_eq!(hot(3), hot(3));
+    assert!((0..8).map(hot).collect::<std::collections::BTreeSet<_>>().len() > 1);
+    assert_eq!(sampled(json!({"temperature": 0})), sampled(json!({})));
+    for bad in [json!({"temperature": -1}), json!({"top_p": 2}), json!({"top_k": "many"})] {
+        assert_eq!(sampled(bad.clone()).0, 400, "{bad}");
+    }
+
     // 5. Anthropic /v1/messages/count_tokens
     let req = json!({
         "model": "test-model",

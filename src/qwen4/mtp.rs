@@ -596,7 +596,7 @@ impl Qwen4Mtp {
                         s.final_ids,
                         s.lm_head_id,
                         Some(&s.cached_final),
-                        Some((head, true)),
+                        super::Head::for_rows(head, true, [Some(0)]),
                         false,
                         true,
                     )?
@@ -644,8 +644,8 @@ impl Qwen4Mtp {
                             .pre_mixer
                             .pop()
                             .ok_or("missing Qwen4 MTP pre-mixer residual")?;
-                        let tok = if let Some(mut toks) = out.tokens {
-                            toks.pop()
+                        let tok = if let Some(mut rows) = out.head {
+                            rows.pop().map(|row| row.pick(None)).transpose()?
                         } else if let Some(h) = out.hidden.pop() {
                             Some(
                                 c.greedy_head(head, vocab, &[&h])?

@@ -10,7 +10,7 @@
 
 mod lookahead;
 
-use crate::{Checkpoint, DFlash2, Decoder, dflash2, kv_store::{KvStore, KvStoreConfig, KvStoreStats}, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
+use crate::{Checkpoint, DFlash2, Decoder, GenerationControls, dflash2, kv_store::{KvStore, KvStoreConfig, KvStoreStats}, qwen4::Qwen4, sampling::TokenSelector, vision::{ImageSpanKey, PromptMultimodal}};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -54,6 +54,8 @@ struct Sequence<'a> {
     disk_last: usize,
     resume_drafting: usize,
     mtp_acc_ewma: f32,
+    /// `None` for plain greedy selection.
+    selector: Option<TokenSelector>,
 }
 
 struct DeferredSubmit {
@@ -62,6 +64,7 @@ struct DeferredSubmit {
     max_new: usize,
     checkpoints: Vec<usize>,
     multimodal: Option<Arc<PromptMultimodal>>,
+    controls: GenerationControls,
     wait_lcp: usize,
 }
 
@@ -247,7 +250,8 @@ impl<'a> Scheduler<'a> {
     /// bounds scheduled input positions per tick (prompt, decode and drafts).
     /// Replaying a rejected prefix restores state and is additional work,
     /// reported separately in `draft_stats().replayed`.
-    /// Sampling is greedy, with the first vocabulary entry winning a tie.
+    /// Selection is greedy, with the first vocabulary entry winning a tie, unless a
+    /// request is submitted with its own [`GenerationControls`].
     ///
     /// The context limit bounds *processed* tokens, as for `Decoder`: its final
     /// logits may emit one additional token which is not fed back into the model.
@@ -692,6 +696,20 @@ impl<'a> Scheduler<'a> {
         checkpoints: &[usize],
         multimodal: Option<Arc<PromptMultimodal>>,
     ) -> Result<CacheLookup, String> {
+        self.submit_with_controls(id, tokens, max_new, checkpoints, multimodal, GenerationControls::default())
+    }
+
+    /// `submit_multimodal` with per-request sampling and tool-name restriction.
+    pub fn submit_with_controls(
+        &mut self,
+        id: &str,
+        tokens: Vec<u32>,
+        max_new: usize,
+        checkpoints: &[usize],
+        multimodal: Option<Arc<PromptMultimodal>>,
+        controls: GenerationControls,
+    ) -> Result<CacheLookup, String> {
+        controls.sampling.validate()?;
         let multimodal = multimodal.filter(|m| !m.is_empty());
         let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         self.healthy()?;
@@ -763,13 +781,14 @@ impl<'a> Scheduler<'a> {
                     max_new,
                     checkpoints: checkpoints.to_vec(),
                     multimodal,
+                    controls,
                     wait_lcp: share,
                 });
                 return Ok(CacheLookup::default());
             }
         }
 
-        self.admit_now(id, tokens, max_new, checkpoints, multimodal)
+        self.admit_now(id, tokens, max_new, checkpoints, multimodal, &controls)
     }
 
     fn best_cached_match_len(&self, tokens: &[u32], image_keys: &[ImageSpanKey]) -> usize {
@@ -821,6 +840,7 @@ impl<'a> Scheduler<'a> {
         max_new: usize,
         checkpoints: &[usize],
         multimodal: Option<Arc<PromptMultimodal>>,
+        controls: &GenerationControls,
     ) -> Result<CacheLookup, String> {
         let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         let max_tokens = i64::try_from(max_new).map_err(|_| "max_new exceeds i64::MAX")?;
@@ -1212,6 +1232,7 @@ impl<'a> Scheduler<'a> {
             disk_last: cached_len,
             resume_drafting: 0,
             mtp_acc_ewma: 2.0,
+            selector: TokenSelector::new(controls),
         });
         Ok(CacheLookup {
             cached_tokens: cached_len,
@@ -1395,7 +1416,7 @@ impl<'a> Scheduler<'a> {
                 continue;
             }
             let id = def.id.clone();
-            match self.admit_now(&def.id, def.tokens, def.max_new, &def.checkpoints, def.multimodal) {
+            match self.admit_now(&def.id, def.tokens, def.max_new, &def.checkpoints, def.multimodal, &def.controls) {
                 Ok(lookup) => {
                     self.deferred_results.push((id, Ok(lookup)));
                 }
@@ -1540,6 +1561,13 @@ impl<'a> Scheduler<'a> {
             }
             let emits = chunks.iter().zip(&plan.emits[first..last])
                 .filter_map(|(chunk, &emit)| chunk.is_ok().then_some(emit != 0)).collect::<Vec<_>>();
+            // Selection state travels with the decoders, one entry per usable chunk.
+            let mut selectors: Vec<Option<TokenSelector>> = Vec::with_capacity(emits.len());
+            for (chunk, handle) in chunks.iter().zip(&plan.handles[first..last]) {
+                if chunk.is_ok() {
+                    selectors.push(self.sequences.get_mut(handle).and_then(|s| s.selector.take()));
+                }
+            }
             let mut active: Vec<_> = chunks.iter_mut().filter_map(|chunk| {
                 chunk.as_mut().ok().map(|(decoder, tokens)| (decoder, tokens.as_slice()))
             }).collect();
@@ -1573,12 +1601,12 @@ impl<'a> Scheduler<'a> {
                     let n = toks0.len();
                     if n >= 2 && n <= tree.tokens.len() && *toks0 == &tree.tokens[..n] {
                         used_tree = true;
-                        vec![dec0.verify_tree_capturing(toks0, &tree.parents[..n], capture_layers)]
+                        vec![dec0.verify_tree_capturing(toks0, &tree.parents[..n], capture_layers, selectors[0].as_mut())]
                     } else {
-                        Decoder::verify_chunks_capturing(&mut active, capture_layers)
+                        Decoder::verify_chunks_capturing(&mut active, capture_layers, &mut selectors)
                     }
                 } else {
-                    Decoder::verify_chunks_capturing(&mut active, capture_layers)
+                    Decoder::verify_chunks_capturing(&mut active, capture_layers, &mut selectors)
                 }
             } else {
                 for idx in first..last {
@@ -1617,6 +1645,7 @@ impl<'a> Scheduler<'a> {
                         &seq_ref.fed_tokens,
                         &seq_ref.image_keys,
                         emits[0],
+                        &mut selectors,
                         capture_layers,
                         &single_cps,
                         &clone_cps,
@@ -1628,7 +1657,7 @@ impl<'a> Scheduler<'a> {
                     );
                     vec![res.map(|(ids, cap)| (ids, 0, 0, cap))]
                 } else {
-                    self.ordinary(&mut active, emits, capture_layers)
+                    self.ordinary(&mut active, emits, &mut selectors, capture_layers)
                         .into_iter().map(|r| r.map(|(ids, cap)| (ids, 0, 0, cap))).collect()
                 }
             }.into_iter();
@@ -1649,17 +1678,25 @@ impl<'a> Scheduler<'a> {
             let batch_mtp = self.builtin_mtp && self.dflash.is_none() && group_len > 1;
             let mut row_drafts: Vec<Vec<i32>> = if batch_mtp { vec![Vec::new(); group_len] } else { Vec::new() };
             let mut mtp_pending: Vec<(usize, u64, u32, usize)> = Vec::new();
+            let mut selectors = selectors.into_iter();
             for (slot, (i, chunk)) in (first..last).zip(chunks).enumerate() {
                 let handle = plan.handles[i];
-                let result = match chunk {
-                    Ok((decoder, chunk_tokens)) => outputs.next().ok_or("missing decoder row")?.map(|row| (decoder, chunk_tokens, row)),
-                    Err(e) => Err(e),
+                let (result, selector) = match chunk {
+                    Ok((decoder, chunk_tokens)) => (
+                        outputs.next().ok_or("missing decoder row")?.map(|row| (decoder, chunk_tokens, row)),
+                        selectors.next().flatten(),
+                    ),
+                    Err(e) => (Err(e), None),
                 };
                 let mut matches = -1;
                 match result {
                     Ok((mut decoder, chunk_tokens, (ids, count, replayed, captured))) => {
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         let advanced = if verify { ids.len() } else { plan.scheduled[i] as usize };
+                        if let Some(mut selector) = selector {
+                            selector.observe(&ids);
+                            sequence.selector = Some(selector);
+                        }
                         let mut pending_dflash_snaps: Vec<([u8; 32], usize, DFlashCheckpoint)> = Vec::new();
                         if !verify && !mid_dflash_caps.is_empty() && i == first {
                             if let Some(df) = self.dflash {
@@ -1910,9 +1947,13 @@ impl<'a> Scheduler<'a> {
                             let cap = (plan.num_draft_tokens_next as usize)
                                 .min(remaining.saturating_sub(ids.len() + 1))
                                 .min(decoder.context_limit().saturating_sub(sequence.computed + 1));
-                            if cap > 0 && !sampled[start..].iter().any(|id| self.stop_ids.contains(id)) {
+                            // Tool names need a restricted choice per token.
+                            let can_draft = sequence.selector.as_ref().is_none_or(|s| !s.in_tool_name());
+                            if cap > 0 && can_draft && !sampled[start..].iter().any(|id| self.stop_ids.contains(id)) {
                                 let seq_count = self.sequences.len();
                                 let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
+                                let tool_open = sequence.selector.as_ref().and_then(TokenSelector::tool_open);
+                                let draft_stops = draft_stops(&self.stop_ids, tool_open);
                                 if let (Some(df), Some(session)) = (self.dflash, &mut sequence.dflash) {
                                     let anchor = *ids.last().expect("nonempty ids");
                                     let use_tree = seq_count == 1
@@ -1924,8 +1965,12 @@ impl<'a> Scheduler<'a> {
                                             session, self.checkpoint, &self.head, anchor, cap, &self.stop_ids,
                                         ) {
                                             Ok(tree) => {
-                                                if tree.tokens.len() >= 2 {
-                                                    drafts.extend(tree.tokens[1..].iter().map(|&id| id as i32));
+                                                // Nodes are topological, so any prefix is a valid tree.
+                                                let keep = tree.tokens.iter().skip(1)
+                                                    .position(|&id| Some(id) == tool_open)
+                                                    .map_or(tree.tokens.len(), |i| i + 1);
+                                                if keep >= 2 {
+                                                    drafts.extend(tree.tokens[1..keep].iter().map(|&id| id as i32));
                                                     sequence.pending_tree = Some(tree);
                                                 }
                                             }
@@ -1952,7 +1997,7 @@ impl<'a> Scheduler<'a> {
                                                     drafts.extend(
                                                         toks.into_iter()
                                                             .map(|id| id as i32)
-                                                            .take_while(|id| !self.stop_ids.contains(id)),
+                                                            .take_while(|id| !draft_stops.contains(id)),
                                                     );
                                                 }
                                                 Err(err) => {
@@ -2006,7 +2051,7 @@ impl<'a> Scheduler<'a> {
                                     } else {
                                         lookahead::propose(&req.tokens, &sampled[start..], cap, self.vocab, self.digits.as_ref())
                                     };
-                                    drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                    drafts.extend(proposed.into_iter().take_while(|id| !draft_stops.contains(id)));
                                 }
                             }
                         }
@@ -2050,17 +2095,18 @@ impl<'a> Scheduler<'a> {
                         Decoder::propose_mtp_batch(&mut batch_refs)
                     };
                     for ((slot, handle, dec, _, _), res) in taken.into_iter().zip(batch_res) {
-                        let seq_id = if let Some(seq) = self.sequences.get_mut(&handle) {
+                        let (seq_id, tool_open) = if let Some(seq) = self.sequences.get_mut(&handle) {
                             seq.decoder = Some(dec);
-                            seq.id.clone()
+                            (seq.id.clone(), seq.selector.as_ref().and_then(TokenSelector::tool_open))
                         } else {
-                            String::new()
+                            (String::new(), None)
                         };
+                        let draft_stops = draft_stops(&self.stop_ids, tool_open);
                         match res {
                             Ok(toks) => {
                                 row_drafts[slot] = toks.into_iter()
                                     .map(|id| id as i32)
-                                    .take_while(|id| !self.stop_ids.contains(id))
+                                    .take_while(|id| !draft_stops.contains(id))
                                     .collect();
                             }
                             Err(err) => {
@@ -2114,12 +2160,45 @@ impl<'a> Scheduler<'a> {
     }
 
     fn ordinary(&self, active: &mut [(&mut Decoder<'a>, &[u32])], emits: Vec<bool>,
-                capture_layers: Option<&[usize]>)
+                selectors: &mut [Option<TokenSelector>], capture_layers: Option<&[usize]>)
         -> Vec<Result<(Vec<u32>, Vec<Vec<f32>>), String>>
     {
         let history = self.dflash.map_or(usize::MAX, DFlash2::capture_history);
-        let prepared = Decoder::forward_chunks_capturing(active, capture_layers, &emits, history);
-        let inputs: Vec<_> = prepared.iter().zip(&emits).filter_map(|(row, &emit)| {
+        // Qwen4 can replace a sampled row with a fused top-k draw; other
+        // families and unrestricted/tool-name choices still need logits.
+        let picks: Vec<bool> = emits.iter().zip(selectors.iter())
+            .map(|(&emit, s)| emit && s.as_ref().is_some_and(TokenSelector::needs_logits)).collect();
+        let greedy: Vec<bool> = emits.iter().zip(&picks).map(|(&emit, &pick)| emit && !pick).collect();
+        let mut logits: Vec<Option<Result<Vec<f32>, String>>> = picks.iter().map(|_| None).collect();
+        let prepared = if picks.contains(&true) && active.iter().any(|(decoder, _)| !decoder.returns_hidden()) {
+            active.iter_mut().enumerate().map(|(i, row)| {
+                if picks[i] {
+                    let (end, values, captured) = row.0.logits_capturing(row.1, capture_layers)?;
+                    logits[i] = Some(Ok(values));
+                    return Ok((end, Vec::new(), captured, None));
+                }
+                Decoder::forward_chunks_capturing(std::slice::from_mut(row), capture_layers, &greedy[i..=i], history, &mut [])
+                    .pop().ok_or("missing decoder row")?
+            }).collect()
+        } else {
+            let mut sampled: Vec<_> = if picks.contains(&true) {
+                selectors.iter_mut().zip(&picks).map(|(s, &pick)| s.as_mut().filter(|_| pick)).collect()
+            } else { Vec::new() };
+            Decoder::forward_chunks_capturing(active, capture_layers, &greedy, history, &mut sampled)
+        };
+        let (wanted, hidden): (Vec<usize>, Vec<&[f32]>) = prepared.iter().enumerate()
+            .filter(|(i, _)| picks[*i] && logits[*i].is_none())
+            .filter_map(|(i, row)| row.as_ref().ok().filter(|r| r.3.is_none()).map(|r| (i, r.1.as_slice()))).unzip();
+        let project_logits = |xs: &[&[f32]]| self.checkpoint.head_logits(&self.head, self.vocab as usize, xs);
+        match project_logits(&hidden) {
+            Ok(rows) => for (&i, row) in wanted.iter().zip(rows) { logits[i] = Some(Ok(row)); },
+            // Retry only the stateless head to isolate bad rows.
+            Err(_) => for (&i, x) in wanted.iter().zip(&hidden) {
+                logits[i] = Some(project_logits(&[*x])
+                    .and_then(|mut rows| rows.pop().ok_or("missing head output".into())));
+            },
+        }
+        let inputs: Vec<_> = prepared.iter().zip(&greedy).filter_map(|(row, &emit)| {
             let (_, hidden, _, pre_tok) = row.as_ref().ok()?;
             (emit && pre_tok.is_none()).then_some(hidden.as_slice())
         }).collect();
@@ -2136,10 +2215,13 @@ impl<'a> Scheduler<'a> {
             }
         };
         let mut rows = rows.into_iter();
-        prepared.into_iter().zip(active).zip(emits).map(|((row, (decoder, _)), emit)| {
+        prepared.into_iter().zip(active).zip(emits).zip(selectors).zip(logits)
+            .map(|((((row, (decoder, _)), emit), selector), logits)| {
             let (end, _, captured, pre_tok) = row?;
             let tokens = if !emit {
                 Vec::new()
+            } else if let (Some(selector), Some(logits)) = (selector, logits) {
+                vec![selector.pick(&logits?)?]
             } else if let Some(tok) = pre_tok {
                 vec![tok]
             } else {
@@ -2159,6 +2241,7 @@ impl<'a> Scheduler<'a> {
         fed_prefix: &[u32],
         image_keys: &[ImageSpanKey],
         emit: bool,
+        selectors: &mut [Option<TokenSelector>],
         capture_layers: Option<&[usize]>,
         checkpoints: &[usize],
         clone_at: &[usize],
@@ -2186,7 +2269,7 @@ impl<'a> Scheduler<'a> {
             } else {
                 capture_layers
             };
-            let mut res = self.ordinary(&mut [(decoder, sub)], vec![false], taps);
+            let mut res = self.ordinary(&mut [(decoder, sub)], vec![false], &mut [None], taps);
             let (_, cap) = res.pop().ok_or("missing checkpoint sub-chunk output")??;
             // Maintain strict contiguity at the tail: if this sub-chunk skipped
             // earlier positions (fast long-context prefill), drop older captures
@@ -2241,7 +2324,7 @@ impl<'a> Scheduler<'a> {
             rel = next_rel;
         }
         let tail = &tokens[rel..];
-        let mut res = self.ordinary(&mut [(decoder, tail)], vec![emit], capture_layers);
+        let mut res = self.ordinary(&mut [(decoder, tail)], vec![emit], selectors, capture_layers);
         let (ids, cap) = res.pop().ok_or("missing checkpoint tail output")??;
         if cap.len() < tail.len() {
             captured_all.clear();
@@ -2287,6 +2370,12 @@ impl<'a> Scheduler<'a> {
         }
         Ok((decoder, tokens))
     }
+}
+
+/// Tokens a linear draft must not contain. The token after a tool-call marker needs
+/// a restricted choice, so the marker can only be emitted, never verified through.
+fn draft_stops(stop_ids: &[i32], tool_open: Option<u32>) -> Vec<i32> {
+    stop_ids.iter().copied().chain(tool_open.map(|id| id as i32)).collect()
 }
 
 fn push_snapshot(snaps: &mut Vec<Arc<crate::decoder::PromptSnapshot>>, snap: Arc<crate::decoder::PromptSnapshot>) {

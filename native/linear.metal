@@ -22,9 +22,15 @@ inline float finish_row(float sum, float silu_scale) {
     return x * (1.0f / (1.0f + exp(-x)));
 }
 
-// One SIMD group per 512 vocabulary entries. Ordered integer keys preserve
-// subnormals, tie both signed zeros, and make any nonfinite logit win so the
-// host rejects the row. Padding sorts below every finite value.
+// Ordered integer keys preserve subnormals, tie both signed zeros, and make
+// any nonfinite logit win so the host rejects just that row. Padding uses 0.
+inline uint logit_key(uint bits) {
+    uint absbits = bits & 0x7fffffffu;
+    return absbits >= 0x7f800000u ? 0xffffffffu :
+           (bits > 0x80000000u ? ~bits : (absbits | 0x80000000u));
+}
+
+// One SIMD group per 512 vocabulary entries.
 kernel void greedy_tiles(device const uint *logits [[buffer(0)]],
                          device uint2 *tiles [[buffer(1)]], constant uint &vocab [[buffer(2)]],
                          uint2 group [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
@@ -32,15 +38,71 @@ kernel void greedy_tiles(device const uint *logits [[buffer(0)]],
     uint best = 0, token = vocab;
     uint start = group.x * 512;
     for (uint id = start + lane; id < min(start + 512, vocab); id += 32) {
-        uint bits = logits[ulong(group.y) * vocab + id];
-        uint absbits = bits & 0x7fffffffu;
-        uint key = absbits >= 0x7f800000u ? 0xffffffffu :
-                   (bits > 0x80000000u ? ~bits : (absbits | 0x80000000u));
+        uint key = logit_key(logits[ulong(group.y) * vocab + id]);
         if (key > best) { best = key; token = id; }
     }
     uint peak = simd_max(best);
     uint winner = simd_min(best == peak ? token : vocab);
     if (lane == 0) tiles[ulong(group.y) * grid.x + group.x] = uint2(peak, winner);
+}
+
+// One SIMD per 256 entries. Keep all eight keys per lane until selected:
+// even all k winners in the same tile (or lane) must survive. Store original
+// logit bits, not probabilities or rounded scores, for the host's normal draw.
+kernel void sample_tiles(device const uint *logits [[buffer(0)]],
+                         device uint2 *out [[buffer(1)]], constant uint2 &shape [[buffer(2)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint vocab = shape.x, k = shape.y, start = group.x * 256 + lane;
+    logits += ulong(group.y) * vocab;
+    out += (ulong(group.y) * grid.x + group.x) * k;
+    uint keys[8];
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        uint id = start + 32 * j;
+        keys[j] = id < vocab ? logit_key(logits[id]) : 0;
+    }
+    for (uint rank = 0; rank < k; ++rank) {
+        uint best = 0, token = 0xffffffffu;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            token = keys[j] > best ? start + 32 * j : token;
+            best = max(best, keys[j]);
+        }
+        uint peak = simd_max(best);
+        uint winner = simd_min(best == peak ? token : 0xffffffffu);
+        if (lane == 0) out[rank] = uint2(winner, peak ? logits[winner] : 0u);
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) if (start + 32 * j == winner) keys[j] = 0;
+    }
+}
+
+// Merge 32 sorted lists at a time, advancing only the winning lane. A token
+// outside any list's first k cannot belong to the union's first k.
+kernel void sample_merge(device const uint2 *lists [[buffer(0)]],
+                         device uint2 *out [[buffer(1)]], constant uint2 &shape [[buffer(2)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint n = shape.x, k = shape.y, base = group.x * 32;
+    lists += (ulong(group.y) * n + base) * k;
+    out += (ulong(group.y) * grid.x + group.x) * k;
+    threadgroup uint2 cached[32 * 32];
+    uint count = min(32u, n - base) * k;
+    for (uint i = lane; i < count; i += 32) cached[i] = lists[i];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint pos = lane * k;
+    for (uint rank = 0; rank < k; ++rank) {
+        uint2 entry = pos < count ? cached[pos] : uint2(0xffffffffu, 0u);
+        uint key = entry.x == 0xffffffffu ? 0 : logit_key(entry.y);
+        uint peak = simd_max(key);
+        uint winner = simd_min(peak == key ? entry.x : 0xffffffffu);
+        if (entry.x == winner && peak) {
+            out[rank] = entry;
+            ++pos;
+        } else if (!peak && lane == 0) {
+            out[rank] = uint2(0xffffffffu, 0u);
+        }
+    }
 }
 
 // Whole gate/up grids are contiguous in [input, hidden] order. The down

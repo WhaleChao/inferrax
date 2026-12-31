@@ -9,15 +9,35 @@ use crate::checkpoint::Checkpoint;
 use crate::linear::NativeProjection;
 use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleCompactItem, PleRoute, PleState, Route, RoutedInput, State, TreeMeta};
 use crate::qwen::{self, dim};
+use crate::sampling::HeadRow;
 use crate::vision::PromptMultimodal;
 use math::{NGrams, STREAMS, ShortConv, gate, inject, mix, norm};
 use serde_json::Value;
 use std::rc::Rc;
 
+/// Per-pass reduction settings are not part of the cached matrix bindings.
+#[derive(Clone, Copy)]
+pub(crate) struct Head<'a> {
+    name: &'a str,
+    last_only: bool,
+    top_k: usize,
+    need_hidden: bool,
+}
+
+impl<'a> Head<'a> {
+    /// `Some(0)` means greedy. Rows without a reduction (including tool names)
+    /// keep their hidden state without disabling the head for their peers.
+    pub(crate) fn for_rows(name: &'a str, last_only: bool, rows: impl IntoIterator<Item = Option<usize>>) -> Option<Self> {
+        let mut need_hidden = false;
+        let top_k = rows.into_iter().inspect(|k| need_hidden |= k.is_none()).flatten().max()?;
+        Some(Self { name, last_only, top_k, need_hidden })
+    }
+}
+
 pub(crate) struct BatchOut {
     pub hidden: Vec<Vec<f32>>,
     pub captured: Vec<Vec<f32>>,
-    pub greedy: Option<Vec<u32>>,
+    pub head: Option<Vec<HeadRow>>,
     pub pre_mixer: Vec<Vec<f32>>,
 }
 
@@ -622,7 +642,7 @@ impl Qwen4 {
         tree: &TreeMeta,
         start: usize,
         capture_layers: Option<&[usize]>,
-        greedy_head: Option<(&str, bool)>,
+        head: Option<Head<'_>>,
     ) -> Result<Option<BatchOut>, String> {
         let n = tokens.len();
         if !(2..=Self::BATCH_ROWS).contains(&n) || !c.supports_resident_projections() {
@@ -664,7 +684,7 @@ impl Qwen4 {
             if crate::interrupted() { return Err("interrupted".into()); }
             let end = count.min(i + State::MAX_DEPTH);
             let final_spec = if end == count {
-                build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some(), self.mtp_active())?
+                build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), head, final_cap_slot.is_some(), self.mtp_active())?
             } else {
                 None
             };
@@ -727,7 +747,7 @@ impl Qwen4 {
                     captures[t][slot * width..(slot + 1) * width].copy_from_slice(v);
                 }
             }
-            return Ok(Some(BatchOut { hidden: out.hidden, captured: captures, greedy: out.tokens, pre_mixer: out.pre_mixer }));
+            return Ok(Some(BatchOut { hidden: out.hidden, captured: captures, head: out.head, pre_mixer: out.pre_mixer }));
         }
         let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
         let mixed = mixers(c, final_base, &xs, eps, false)?;
@@ -738,7 +758,7 @@ impl Qwen4 {
             }
         }
         let pre_mixer = if self.mtp_active() { streams } else { Vec::new() };
-        Ok(Some(BatchOut { hidden, captured: captures, greedy: None, pre_mixer }))
+        Ok(Some(BatchOut { hidden, captured: captures, head: None, pre_mixer }))
     }
 
     pub(crate) fn restore(&mut self, snapshot: Snapshot) {
@@ -849,14 +869,13 @@ impl Qwen4 {
     /// `capture_layers`, captures the next layer's (`L + 1`) `attn_hyper_connection`
     /// mixed output (or the final `hyper_connection_mixer` output if `L + 1 == num_layers`),
     /// concatenated per token into `[capture_layers.len() * width]`.
-    /// When `greedy_head` is `Some((name, last_only))`, attempts to fuse the final
-    /// `hyper_connection_mixer` and greedy vocabulary reduction into the last routed
-    /// GPU command, returning precomputed token IDs when available.
+    /// When requested, fuse the final mixer and greedy or top-k vocabulary
+    /// reduction into the last routed GPU command.
     pub(crate) fn forward_batch_capturing(
         c: &Checkpoint,
         rows: &mut [(&mut Self, &[u32], usize, Option<&PromptMultimodal>)],
         capture_layers: Option<&[usize]>,
-        greedy_head: Option<(&str, bool)>,
+        head: Option<Head<'_>>,
     ) -> Vec<Result<BatchOut, String>>
     {
         let count = match rows {
@@ -884,7 +903,7 @@ impl Qwen4 {
                 let need_pre = state.mtp_active();
                 let final_spec = build_final_spec(
                     c, final_base, state.final_ids, state.lm_head_id,
-                    Some(&state.cached_final), greedy_head, final_cap_slot.is_some(), need_pre,
+                    Some(&state.cached_final), head, final_cap_slot.is_some(), need_pre,
                 ).ok().flatten();
                 let mrope_buf = mm.and_then(|m| {
                     state
@@ -933,7 +952,7 @@ impl Qwen4 {
                                 captured[0][slot * width..(slot + 1) * width].copy_from_slice(h0);
                             }
                         }
-                        return vec![Ok(BatchOut { hidden: out.hidden, captured, greedy: out.tokens, pre_mixer: out.pre_mixer })];
+                        return vec![Ok(BatchOut { hidden: out.hidden, captured, head: out.head, pre_mixer: out.pre_mixer })];
                     }
                     Ok((advanced, mut batch, layer_caps, None)) if advanced > 0 && batch.len() == 1 => {
                         let row = batch.pop().unwrap();
@@ -991,7 +1010,7 @@ impl Qwen4 {
         }
         let mut span_errors = vec![None; rows.len()];
         let mut fused_hidden: Vec<Option<Vec<Vec<f32>>>> = vec![None; rows.len()];
-        let mut fused_greedy: Vec<Option<Vec<u32>>> = vec![None; rows.len()];
+        let mut fused_head: Vec<Option<Vec<HeadRow>>> = (0..rows.len()).map(|_| None).collect();
         let mut fused_pre_mixer: Vec<Option<Vec<Vec<f32>>>> = vec![None; rows.len()];
         for i in 0..count {
             if crate::interrupted() {
@@ -1068,7 +1087,7 @@ impl Qwen4 {
                         .map(|(_, (state, tokens, _, _))| (&mut state.layers[i..end], &tokens[..len])).collect();
                     let xs: Vec<_> = group.iter().flat_map(|&(r, _, _, _, _, _)| streams[r][..len].iter().filter_map(|x| x.as_deref().ok())).collect();
                     let final_spec = if end == count {
-                        build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some(), need_pre).ok().flatten()
+                        build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), head, final_cap_slot.is_some(), need_pre).ok().flatten()
                     } else { None };
                     match routed_span(c, &mut layers, &xs, &starts, eps, i, cap_ids, final_spec, mrope, None) {
                         Ok((0, _, _, _)) => continue, // no submission, eligible for the ordinary path
@@ -1102,8 +1121,8 @@ impl Qwen4 {
                                 let mut hidden_it = out.hidden.into_iter();
                                 let pre_empty = out.pre_mixer.is_empty();
                                 let mut pre_it = out.pre_mixer.into_iter();
-                                let last_only = greedy_head.is_some_and(|(_, lo)| lo);
-                                let mut tok_it = out.tokens.map(Vec::into_iter);
+                                let last_only = head.is_some_and(|h| h.last_only);
+                                let mut tok_it = out.head.map(Vec::into_iter);
                                 for &(r, _, _, _, _, _) in group {
                                     let h: Vec<Vec<f32>> = if hidden_empty {
                                         Vec::new()
@@ -1123,7 +1142,7 @@ impl Qwen4 {
                                     });
                                     if let Some(it) = tok_it.as_mut() {
                                         let take = if last_only { 1 } else { len };
-                                        fused_greedy[r] = Some(it.by_ref().take(take).collect());
+                                        fused_head[r] = Some(it.by_ref().take(take).collect());
                                     }
                                 }
                             }
@@ -1248,9 +1267,9 @@ impl Qwen4 {
         // The last mixer is stateless too. When all rows completed the fused
         // GPU tail, return directly without another wait.
         if fused_hidden.iter().all(Option::is_some) && span_errors.iter().all(Option::is_none) {
-            return fused_hidden.into_iter().zip(captures).zip(fused_greedy).zip(fused_pre_mixer)
-                .map(|(((hidden, captured), greedy), pm)| Ok(BatchOut {
-                    hidden: hidden.unwrap(), captured, greedy, pre_mixer: pm.unwrap_or_default(),
+            return fused_hidden.into_iter().zip(captures).zip(fused_head).zip(fused_pre_mixer)
+                .map(|(((hidden, captured), head), pm)| Ok(BatchOut {
+                    hidden: hidden.unwrap(), captured, head, pre_mixer: pm.unwrap_or_default(),
                 })).collect();
         }
         let base = final_base;
@@ -1273,15 +1292,15 @@ impl Qwen4 {
                     } else {
                         Vec::new()
                     };
-                    Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
+                    Ok(BatchOut { hidden: out, captured: cap, head: None, pre_mixer })
                 }).collect();
             }
         }
-        rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_greedy).zip(fused_pre_mixer)
+        rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_head).zip(fused_pre_mixer)
             .map(|(((((((state, _, start, _), span), error), mut cap), fh), fg), fpm)| {
                 if let Some(error) = error { return Err(error); }
                 if let Some(hidden) = fh {
-                    return Ok(BatchOut { hidden, captured: cap, greedy: fg, pre_mixer: fpm.unwrap_or_default() });
+                    return Ok(BatchOut { hidden, captured: cap, head: fg, pre_mixer: fpm.unwrap_or_default() });
                 }
                 let want_pm = state.mtp_active();
                 let mut pre_mixer = if want_pm { Vec::with_capacity(span.len()) } else { Vec::new() };
@@ -1298,7 +1317,7 @@ impl Qwen4 {
                     }
                     Ok(h)
                 }).collect::<Result<Vec<_>, String>>()?;
-                Ok(BatchOut { hidden: out, captured: cap, greedy: None, pre_mixer })
+                Ok(BatchOut { hidden: out, captured: cap, head: None, pre_mixer })
             }).collect()
     }
 }
@@ -1306,21 +1325,23 @@ impl Qwen4 {
 fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
                         lm_head_id: Option<usize>,
                         cache_slot: Option<&std::cell::Cell<Option<(u64, u64, bool, CachedFinalBindings)>>>,
-                        greedy_head: Option<(&str, bool)>,
+                        head: Option<Head<'_>>,
                         need_hidden: bool,
                         need_pre_mixer: bool)
     -> Result<Option<FinalSpec<'a>>, String>
 {
-    let want_std_head = greedy_head.is_some_and(|(h, _)| h == "language_model.lm_head" || h == "lm_head");
+    let top_k = head.map_or(0, |h| h.top_k);
+    let need_hidden = need_hidden || head.is_some_and(|h| h.need_hidden);
+    let head_last_only = head.is_some_and(|h| h.last_only);
+    let want_std_head = head.is_some_and(|h| matches!(h.name, "language_model.lm_head" | "lm_head"));
     let cacheable = cache_slot.is_some()
         && base.ends_with(".hyper_connection_mixer")
-        && (greedy_head.is_none() || want_std_head);
+        && (head.is_none() || want_std_head);
     let (sid, sgen) = c.shared_identity();
     if cacheable {
         if let Some((cid, cgen, has_head, bindings)) = cache_slot.unwrap().get() {
             if cid == sid && cgen == sgen && has_head == want_std_head {
-                let head_last_only = greedy_head.is_some_and(|(_, lo)| lo);
-                return Ok(Some(FinalSpec::Cached { bindings, head_last_only, need_hidden, need_pre_mixer }));
+                return Ok(Some(FinalSpec::Cached { bindings, top_k, head_last_only, need_hidden, need_pre_mixer }));
             }
         }
     }
@@ -1344,15 +1365,15 @@ fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
         Some(id) => c.cached_f32_buffer_by_id(id, &norm_name)?,
         None => c.cached_f32_buffer(&norm_name)?,
     };
-    let (lm_head, head_last_only) = match greedy_head {
-        Some((head, last_only)) => {
+    let lm_head = match head {
+        Some(Head { name: head, .. }) => {
             let m = match lm_head_id {
                 Some(id) if head == "language_model.lm_head" || head == "lm_head" => c.projection_matrix_by_id(id, head)?,
                 _ => c.projection_matrix(head, None)?,
             };
-            (m.packed.is_some().then_some(m), last_only)
+            m.packed.is_some().then_some(m)
         }
-        None => (None, false),
+        None => None,
     };
     if cacheable {
         if let Some(nb) = norm_buf {
@@ -1373,12 +1394,12 @@ fn build_final_spec<'a>(c: &'a Checkpoint, base: &str, ids: [Option<usize>; 3],
                         width,
                     };
                     cache_slot.unwrap().set(Some((sid, sgen, want_std_head, bindings)));
-                    return Ok(Some(FinalSpec::Cached { bindings, head_last_only, need_hidden, need_pre_mixer }));
+                    return Ok(Some(FinalSpec::Cached { bindings, top_k, head_last_only, need_hidden, need_pre_mixer }));
                 }
             }
         }
     }
-    Ok(Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, head_last_only, need_hidden, need_pre_mixer }))
+    Ok(Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, top_k, head_last_only, need_hidden, need_pre_mixer }))
 }
 
 fn mixer(c: &Checkpoint, base: &str, streams: &[f32], eps: f32, inject: bool)

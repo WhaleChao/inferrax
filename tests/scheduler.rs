@@ -1,4 +1,4 @@
-use inferrax::{Checkpoint, scheduler::{Event, Scheduler, SchedulerOptions}};
+use inferrax::{Checkpoint, GenerationControls, SamplingParams, ToolCallMarkers, ToolNameGrammar, scheduler::{Event, Scheduler, SchedulerOptions}};
 use serde_json::json;
 use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
@@ -209,6 +209,59 @@ fn scheduler_greedy_ties_choose_first_vocabulary_entry() {
     s.submit("tie", vec![1], 3).unwrap();
     assert_eq!(tokens(&s.tick().unwrap()), vec![("tie", 0, true)]);
     assert!(s.is_empty());
+}
+
+#[test]
+fn scheduler_samples_per_request_and_repeats_a_seed() {
+    // All logits are equal, so greedy always picks token 0 and sampling is uniform.
+    let f = Fixture::with_head(64, &[], false, &[0.;6]);
+    let c = f.open();
+    let run = |seeds: &[Option<u64>]| -> Vec<Vec<u32>> {
+        let mut s = Scheduler::new(&c, 4, 8).unwrap();
+        for (i, &seed) in seeds.iter().enumerate() {
+            let sampling = match seed {
+                Some(_) => SamplingParams { temperature: 1.0, seed, ..SamplingParams::GREEDY },
+                None => SamplingParams::GREEDY,
+            };
+            let controls = GenerationControls { sampling, ..Default::default() };
+            s.submit_with_controls(&i.to_string(), vec![1], 24, &[], None, controls).unwrap();
+        }
+        let events = drain(&mut s);
+        assert!(events.iter().all(|e| e.error.is_none()), "{events:?}");
+        (0..seeds.len()).map(|i| events.iter().filter(|e| e.id == i.to_string())
+            .filter_map(|e| e.token).collect()).collect()
+    };
+    let out = run(&[Some(1), None, Some(2), Some(1)]);
+    assert_eq!(out[1], [0; 24], "a greedy peer is unaffected");
+    assert_eq!(out[0], out[3]);
+    assert_ne!(out[0], out[2]);
+    assert!((0..3).all(|t| out[0].contains(&t)), "{:?}", out[0]);
+    assert_eq!(run(&[Some(1)])[0], out[0], "batching must not change a seeded result");
+
+    let mut s = Scheduler::new(&c, 1, 8).unwrap();
+    let sampling = SamplingParams { temperature: f32::NAN, ..SamplingParams::GREEDY };
+    assert!(s.submit_with_controls("bad", vec![1], 1, &[], None, GenerationControls { sampling, ..Default::default() }).is_err());
+}
+
+#[test]
+fn scheduler_restricts_tokens_after_a_tool_marker() {
+    let f = Fixture::new(32, &[], false);
+    let c = f.open();
+    let markers = ToolCallMarkers { open: 1, close: None, think_open: None, think_close: None };
+    // The model always repeats token 1. Only "ab" (tokens 0, 2) may follow it.
+    let grammar = ToolNameGrammar::build(markers, &["ab".into()], |t| match t {
+        "a" => Some(0),
+        "b" => Some(2),
+        _ => None,
+    }).unwrap();
+    let mut s = Scheduler::new(&c, 2, 8).unwrap();
+    let controls = GenerationControls { tool_names: Some(std::sync::Arc::new(grammar)), ..Default::default() };
+    s.submit_with_controls("tool", vec![1], 3, &[], None, controls).unwrap();
+    s.submit("free", vec![1], 3).unwrap();
+    let events = drain(&mut s);
+    let of = |id: &str| events.iter().filter(|e| e.id == id).filter_map(|e| e.token).collect::<Vec<_>>();
+    assert_eq!(of("free"), [1, 1, 1]);
+    assert_eq!(of("tool"), [1, 0, 2]);
 }
 
 #[test]

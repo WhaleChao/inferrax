@@ -2105,10 +2105,12 @@ impl OpsTape {
     ) {
         self.lm_head_batch_prepped(
             proj, x_f32, x_h, x_sum, false, win_ids, win_vals, logits_f16, logits_fallback,
-            count, cols, vocab, unpadded_vocab, write_f16, softcap, n_tiles_stride,
+            count, cols, vocab, unpadded_vocab, write_f16, softcap, n_tiles_stride, false,
         );
     }
 
+    /// `keep_logits` leaves all `count` rows of scores in `logits_fallback`
+    /// (`[count, vocab]`, softcapped), which the fused argmax heads never write.
     #[allow(clippy::too_many_arguments)]
     pub fn lm_head_batch_prepped(
         &mut self,
@@ -2128,9 +2130,10 @@ impl OpsTape {
         write_f16: bool,
         softcap: f32,
         n_tiles_stride: usize,
+        keep_logits: bool,
     ) {
         let mut c = Self::blank(OP_LM_HEAD_BATCH);
-        c.flags = u32::from(xh_prepped);
+        c.flags = u32::from(xh_prepped) | (u32::from(keep_logits) << 1);
         c.proj = proj;
         c.b[0] = x_f32;
         c.b[1] = x_h;
@@ -4783,7 +4786,7 @@ mod tests {
                     t.lm_head_batch_prepped(
                         p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), true,
                         Some(c_ids.as_buf()), Some(c_vals.as_buf()), None, fb_lg.as_buf(),
-                        count, cols, rows, rows, false, 0.0, n_tiles,
+                        count, cols, rows, rows, false, 0.0, n_tiles, false,
                     );
                     t.execute(&gpu, &[]).unwrap();
                 }
@@ -4794,6 +4797,23 @@ mod tests {
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
                 assert!(md_v <= 1e-4, "count={count} lm_head_batch WAR mismatch: max_diff={md_v}");
+
+                // Sampling reads every row of scores, which the fused heads skip.
+                let plain = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+                let mut kept = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+                kept.as_mut_slice::<f32>(count * rows).fill(f32::NAN);
+                let mut t = OpsTape::default();
+                t.project(p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), plain.as_buf(), count, false);
+                t.lm_head_batch_prepped(
+                    p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), false,
+                    Some(c_ids.as_buf()), Some(c_vals.as_buf()), None, kept.as_buf(),
+                    count, cols, rows, rows, false, 20.0, n_tiles, true,
+                );
+                t.execute(&gpu, &[]).unwrap();
+                for (i, (a, b)) in plain.as_slice::<f32>(count * rows).iter().zip(kept.as_slice::<f32>(count * rows)).enumerate() {
+                    let want = (a / 20.0).tanh() * 20.0;
+                    assert!((want - b).abs() <= 1e-3, "count={count} kept logit {i}: {b}, expected {want}");
+                }
             }
         }
     }

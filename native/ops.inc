@@ -4268,6 +4268,8 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> wvals = ops_buf(c->b[4]) ?: xf;
                     id<MTLBuffer> lf16 = ops_buf(c->b[5]) ?: xf;
                     id<MTLBuffer> lfb = ops_buf(c->b[6]);
+                    // Sampling needs every score; the fused heads keep only each tile's best.
+                    bool keep_logits = (c->flags & 2u) != 0u;
                     bool bh_prepped = ((c->flags & 1u) != 0u &&
                                        xh != nil && xs != nil &&
                                        xh == prepped_xh_buf && c->b[1].off == prepped_xh_off &&
@@ -4276,7 +4278,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     prepped_xs_buf = nil; prepped_xs_off = 0;
                     id<MTLBuffer> wb = nil;
                     size_t w_off = 0, s_off = 0, b_off = 0;
-                    bool can_aff4 = (st->affine4_batch_head != nil && xf && xh && xs &&
+                    bool can_aff4 = (!keep_logits && st->affine4_batch_head != nil && xf && xh && xs &&
                                      bp.count >= 1u && bp.count <= 32u &&
                                      c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
                                      c->proj.layout.group == 64u &&
@@ -4284,7 +4286,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                      bp.cols > 0u && (bp.cols & 63u) == 0u &&
                                      c->proj.rows >= bp.unpadded_vocab &&
                                      m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off));
-                    bool can_aff456_nax = (!can_aff4 && st->affine456_batch_head_nax != nil &&
+                    bool can_aff456_nax = (!keep_logits && !can_aff4 && st->affine456_batch_head_nax != nil &&
                                            xf && xh && bp.write_f16 == 0u &&
                                            bp.count >= 2u && bp.count <= 16u &&
                                            c->proj.layout.quant_fmt == 0u &&
@@ -4412,6 +4414,9 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         }
                         uint32_t max_batch = (uint32_t)MIN((size_t)bp.count, (lfb.length - c->b[6].off) / row_bytes);
                         if (max_batch == 0u) max_batch = 1u;
+                        if (keep_logits && max_batch < bp.count) {
+                            OPS_FAIL(@"OpsLmHeadBatch cannot keep every row of logits");
+                        }
                         uint32_t tiles = (bp.unpadded_vocab + 511u) / 512u;
                         for (uint32_t t0 = 0u; t0 < bp.count; t0 += max_batch) {
                             uint32_t bn = MIN(max_batch, bp.count - t0);

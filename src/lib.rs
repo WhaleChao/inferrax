@@ -22,6 +22,7 @@ mod qwen;
 mod qwen35;
 mod qwen4;
 pub mod rax;
+mod sampling;
 pub mod scheduler;
 pub mod server;
 pub mod ui;
@@ -33,6 +34,7 @@ pub use experts::ExpertStats;
 pub use linear::MemoryStats;
 pub use lora::LoraAdapter;
 pub use quant::{ActQuantMode, GpuQuantMatrix, QuantDispatch, QuantEngine, QuantFormat, QuantLayout, QuantMatrix};
+pub use sampling::{GenerationControls, SamplingParams, ToolCallMarkers, ToolNameGrammar};
 pub use server::{Server, ServerConfig, ServerStats};
 
 use std::cell::Cell;

@@ -7,6 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod support;
+
 struct Rng(u64);
 impl Rng {
     fn next_u32(&mut self) -> u32 {
@@ -2108,6 +2110,36 @@ fn muse_glimmer_oq4e_mixed_bits_dflash2_block16_and_batched_cc4() {
         assert_eq!(&df_out[&format!("df-{i}")], exp, "oQ4e DFlash2 cc=4 seq {i} mismatch");
     }
     assert!(sched_df.draft_stats().verified > 0, "expected DFlash2 cc=4 to verify drafts");
+}
+
+/// Sampled requests draft too: tree checks when alone, batched linear checks otherwise.
+#[test]
+fn muse_glimmer_drafting_does_not_change_sampled_output() {
+    let cases = [
+        ("bf16", TargetQuantLayout::Bf16Hf, DraftLayout::Bf16DFlash2),
+        ("q4", TargetQuantLayout::FractionalQ4, DraftLayout::FractionalQ4DFlash2),
+        ("mixed", TargetQuantLayout::MlxMixedOq4e, DraftLayout::ShardedMlxAffineDFlash2),
+    ];
+    for (tag, target_layout, draft_layout) in cases {
+        let tdir = TempDir::new(&format!("sampled_target_{tag}"));
+        let ddir = TempDir::new(&format!("sampled_draft_{tag}"));
+        let _oracle = build_synthetic_target(&tdir.0, target_layout, 4, 16, 1024, 81818);
+        build_synthetic_draft(&ddir.0, draft_layout, 91919);
+        let target = unsafe { Checkpoint::open(&tdir.0) }.unwrap();
+        let draft = unsafe { DFlash2::open_with_format(&ddir.0, &target, QuantFormat::Int4Affine) }.unwrap();
+        let prompts: Vec<Vec<u32>> = (0..3)
+            .map(|s| (0..12).map(|i| ((i * 5 + s * 7 + 3) % 58) as u32).collect())
+            .collect();
+        for n in [1, 3] {
+            support::assert_drafting_keeps_samples(&format!("muse {tag} x{n}"), tag == "bf16", &prompts[..n], 16, |drafting| {
+                if drafting {
+                    Scheduler::with_dflash2(&target, &draft, n, 256, 7).unwrap()
+                } else {
+                    Scheduler::new(&target, n, 256).unwrap()
+                }
+            });
+        }
+    }
 }
 
 /// Regression for Issue #44: DFlash2 cold Request 1 vs warm RAM-rewound Request 2/3 AND

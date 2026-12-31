@@ -66,7 +66,7 @@ enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, 
        DeltaConvPrepare, DeltaUpdateGate, DeltaAllPair, DeltaAllHead, DeltaAllHead1,
        GqaPrepare, GqaScores, GqaSoftmax, GqaMix, GqaFused, GqaFused512, GqaFlash, GqaFlashSplit, GqaFlashSplit2, GqaFlashSplit3, GqaFlashSplit4, GqaFlashSplitH1, GqaFlashSplitH2, GqaFlashSplitH3, GqaFlashSplitH4, GqaFlashSplitSram, GqaFlashReduce, GqaAll1, HcNorm, HcNorm2048, HcNorm2048Moe, HcMix, AffineTile,
        ResidentSelect, ResidentSelect256, ResidentSelectMatch256, ResidentExpert, ResidentCombine, ResidentDownCombine,
-       ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
+       ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, SampleTiles, SampleMerge, DeltaRepairKernel,
        PleGateNorm, PleConvAdd,
        DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge,
        AffineLanesK8,
@@ -383,7 +383,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                              @"gqa_prepare", @"gqa_scores",
                              @"gqa_softmax", @"gqa_mix", @"gqa_fused", @"gqa_fused512", @"gqa_flash", @"gqa_flash_split", @"gqa_flash_split_2", @"gqa_flash_split_3", @"gqa_flash_split_4", @"gqa_flash_split_h1", @"gqa_flash_split_h2", @"gqa_flash_split_h3", @"gqa_flash_split_h4", @"gqa_flash_split_sram", @"gqa_flash_reduce", @"gqa_all_1", @"hc_norm", @"hc_norm_2048", @"hc_norm_2048_moe", @"hc_mix", @"affine_tile",
                              @"resident_select", @"resident_select_256", @"resident_select_match_256", @"resident_expert", @"resident_combine", @"resident_down_combine",
-                             @"resident_match", @"resident_paired_gate_up", @"resident_paired_gate_up_4", @"resident_paired_gate_up_lo", @"resident_paired_gate_up_mid", @"resident_paired_gate_up_hi", @"resident_paired_down", @"resident_paired_down_r4", @"resident_paired_down_lo", @"resident_paired_down_mid", @"resident_paired_down_hi", @"resident_shared_gate_up", @"resident_shared_gate_up_k2", @"resident_shared_gate_up_k4", @"resident_shared_gate_up_q8", @"resident_gate_up_flex", @"resident_down_flex", @"greedy_tiles", @"delta_repair",
+                             @"resident_match", @"resident_paired_gate_up", @"resident_paired_gate_up_4", @"resident_paired_gate_up_lo", @"resident_paired_gate_up_mid", @"resident_paired_gate_up_hi", @"resident_paired_down", @"resident_paired_down_r4", @"resident_paired_down_lo", @"resident_paired_down_mid", @"resident_paired_down_hi", @"resident_shared_gate_up", @"resident_shared_gate_up_k2", @"resident_shared_gate_up_k4", @"resident_shared_gate_up_q8", @"resident_gate_up_flex", @"resident_down_flex", @"greedy_tiles", @"sample_tiles", @"sample_merge", @"delta_repair",
                              @"ple_gate_norm", @"ple_conv_add",
                              @"dflash_rms_norm", @"dflash_conv", @"dflash_conv_res_norm", @"dflash_ctx_kv_write",
                              @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_attn_128_blk_split", @"dflash_attn_128_blk_reduce", @"dflash_topk_tiles", @"dflash_topk_merge",
@@ -1791,10 +1791,42 @@ static bool apply_group(void *handle, const Projection *jobs, size_t jobCount, b
     }
 }
 
-// Keep packed vocabulary logits in staging. Only the tile maxima are read
-// after completion. A non-fitting matrix falls back before any submission.
-bool emlx_linear_greedy(void *handle, const Projection *job, const float *const *inputs,
-                        size_t count, uint32_t *tokens, bool *submitted, char *error, size_t capacity) {
+typedef struct { uint32_t id; float logit; } Candidate;
+typedef struct { size_t a, b; } SampleScratch;
+
+// Two alternating workspaces suffice for any number of 32-way merge passes.
+static bool plan_sample(uint32_t vocab, uint32_t k, size_t rows, size_t cursor, size_t limit, SampleScratch *s) {
+    size_t lists = (vocab + 255) / 256;
+    return k && k <= MIN(32u, vocab) &&
+        region(&cursor, rows * lists * k, sizeof(Candidate), limit, &s->a) &&
+        region(&cursor, rows * ((lists + 31) / 32) * k, sizeof(Candidate), limit, &s->b);
+}
+
+static size_t encode_sample(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
+                            size_t logits, uint32_t vocab, uint32_t k, size_t rows, SampleScratch s) {
+    size_t input = logits, output = s.a;
+    uint32_t shape[2] = {vocab, k};
+    uint32_t lists = (vocab + 255) / 256;
+    for (int pipeline = SampleTiles;; pipeline = SampleMerge) {
+        [encoder setComputePipelineState:linear->pipelines[pipeline]];
+        [encoder setBuffer:linear->staging offset:input atIndex:0];
+        [encoder setBuffer:linear->staging offset:output atIndex:1];
+        [encoder setBytes:shape length:sizeof(shape) atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake(lists, rows, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+        if (lists == 1) return output;
+        staging_barrier(linear, encoder);
+        input = output;
+        output = input == s.a ? s.b : s.a;
+        shape[0] = lists;
+        lists = (lists + 31) / 32;
+    }
+}
+
+// Keep packed vocabulary logits in staging. Only tile maxima (greedy) or the
+// final k pairs are read. A non-fitting matrix falls back before submission.
+bool emlx_linear_head(void *handle, const Projection *job, const float *const *inputs,
+                      size_t count, uint32_t *tokens, Candidate *candidates, uint32_t k,
+                      bool *submitted, char *error, size_t capacity) {
     @autoreleasepool {
         *submitted = false;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
@@ -1805,23 +1837,34 @@ bool emlx_linear_greedy(void *handle, const Projection *job, const float *const 
         uint32_t vocab = (uint32_t)job->rows;
         size_t tiles = (vocab + 511) / 512, result;
         typedef struct { uint32_t score, id; } Winner;
-        if (!region(&slice.end, count * tiles, sizeof(Winner), staging.length, &result)) return true;
+        SampleScratch scratch = {0};
+        if (k) {
+            if (!plan_sample(vocab, k, count, slice.end, staging.length, &scratch)) return true;
+        } else if (!region(&slice.end, count * tiles, sizeof(Winner), staging.length, &result)) return true;
         id<MTLCommandBuffer> command = sync_command_buffer(linear->queue);
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!encoder) { report(error, capacity, @"Could not encode greedy projection"); return false; }
+        if (!encoder) { report(error, capacity, @"Could not encode vocabulary projection"); return false; }
         uint8_t *storage = staging.contents;
         size_t bytes = job->layout.cols * sizeof(float);
         for (size_t i = 0; i < count; ++i) memcpy(storage + slice.input + i * bytes, inputs[i], bytes);
-        project(linear, encoder, job, slice, 0, vocab, count);
-        [encoder setComputePipelineState:linear->pipelines[GreedyTiles]];
-        [encoder setBuffer:staging offset:slice.result atIndex:0];
-        [encoder setBuffer:staging offset:result atIndex:1];
-        [encoder setBytes:&vocab length:sizeof(vocab) atIndex:2];
-        [encoder dispatchThreadgroups:MTLSizeMake(tiles, count, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+        project_opts(linear, encoder, job, slice, 0, vocab, count, !k);
+        if (k) {
+            result = encode_sample(linear, encoder, slice.result, vocab, k, count, scratch);
+        } else {
+            [encoder setComputePipelineState:linear->pipelines[GreedyTiles]];
+            [encoder setBuffer:staging offset:slice.result atIndex:0];
+            [encoder setBuffer:staging offset:result atIndex:1];
+            [encoder setBytes:&vocab length:sizeof(vocab) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(tiles, count, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+        }
         [encoder endEncoding];
         *submitted = true;
         if (count > 1) ++linear->batched_dispatches;
         if (!complete(linear, command, error, capacity)) return false;
+        if (k) {
+            memcpy(candidates, storage + result, count * k * sizeof(Candidate));
+            return true;
+        }
         const Winner *winners = (const Winner *)(storage + result);
         for (size_t i = 0; i < count; ++i) {
             Winner best = {0, vocab};
