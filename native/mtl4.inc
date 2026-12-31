@@ -6,6 +6,7 @@
 
 #include <os/lock.h>
 #include <sched.h>
+#include <unistd.h>
 
 typedef struct {
     uintptr_t key;
@@ -13,6 +14,21 @@ typedef struct {
 } Mtl4ResEntry;
 
 @class EmlxMtl4State;
+
+// Command buffers bracketed by GPU-written progress marks: the two ordinary
+// slots and the background repair.
+enum { Mtl4RepairSlot = 2, Mtl4SlotCount = 3, Mtl4MarkStride = 16 };
+
+// Outlives the queue's state if a feedback callback arrives late.
+@interface EmlxMtl4Feedback : NSObject {
+@public
+    os_unfair_lock lock;
+    uint64_t received;
+    NSString *reason;
+}
+@end
+@implementation EmlxMtl4Feedback
+@end
 
 static inline bool emlx_mtl4_enabled(void) {
     static int enabled = -1;
@@ -58,6 +74,7 @@ API_AVAILABLE(macos(26.0))
     __unsafe_unretained id<MTLComputePipelineState> cur_pso;
     uint64_t bound_base[31];
     MTL4VisibilityOptions vis_opt;
+    int slot;
 }
 - (MTLDispatchType)dispatchType;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
@@ -108,10 +125,139 @@ API_AVAILABLE(macos(26.0))
     uint64_t ev_val;
     uint64_t repair_ev_val;
 
+    id<MTLBuffer> marks;
+    uint8_t *mark_ptr;
+    uint64_t pending_ev[Mtl4SlotCount];  // first event value that covers the slot, 0 once checked
+    uint32_t fault;                      // slots that failed and were not reported yet
+    uint32_t last_fault;                 // slots behind the most recent reported failure
+    uint64_t repairs;                    // id of the latest background repair
+    NSMutableIndexSet *lost_repairs;     // ids of repairs that never completed
+    uint64_t submitted;
+    EmlxMtl4Feedback *feedback;
+    int drop_slot;                       // tests only: 1 + slot to drop once, negative to drop only its finish mark
+
     id<MTLComputePipelineState> wake_pso;
     EmlxMtl4Encoder *enc_adapter;
 }
 @end
+
+// A queue event is signaled even when the work before it failed or never ran.
+// The GPU writes one mark before and one after each command buffer, so
+// untouched output buffers cannot be mistaken for fresh results.
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_mark(EmlxMtl4State *m4, id<MTL4ComputeCommandEncoder> enc4, int slot, bool finish) {
+    const MTLStages stages = MTLStageDispatch | MTLStageBlit;
+    if (finish) {
+        if (m4->drop_slot == -(slot + 1)) { m4->drop_slot = 0; return; }
+        [enc4 barrierAfterEncoderStages:stages beforeEncoderStages:MTLStageBlit
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    [enc4 fillBuffer:m4->marks range:NSMakeRange((NSUInteger)slot * Mtl4MarkStride + (finish ? 4u : 0u), 4) value:1];
+    if (!finish) {
+        [enc4 barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:stages
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+}
+
+API_AVAILABLE(macos(26.0))
+static inline bool mtl4_started(EmlxMtl4State *m4, int slot) {
+    return *(volatile uint8_t *)(m4->mark_ptr + slot * Mtl4MarkStride) == 1;
+}
+
+API_AVAILABLE(macos(26.0))
+static inline bool mtl4_finished(EmlxMtl4State *m4, int slot) {
+    return mtl4_started(m4, slot) && *(volatile uint8_t *)(m4->mark_ptr + slot * Mtl4MarkStride + 4) == 1;
+}
+
+// A lost repair damages only the sequence it belonged to. Rust finds that one
+// by the repair's id, so an unrelated request does not get the error.
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_lose(EmlxMtl4State *m4, int slot) {
+    if (slot == Mtl4RepairSlot) {
+        [m4->lost_repairs addIndex:(NSUInteger)m4->repairs];
+        fprintf(stderr, "inferrax: a Metal 4 state repair did not complete\n");
+    } else {
+        m4->fault |= 1u << slot;
+    }
+}
+
+// Check every submission covered by event value `through`, which must have
+// been signaled. Failures stay recorded until mtl4_take_fault reports them.
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_collect(EmlxMtl4State *m4, uint64_t through) {
+    for (int slot = 0; slot < Mtl4SlotCount; ++slot) {
+        if (!m4->pending_ev[slot] || m4->pending_ev[slot] > through) continue;
+        m4->pending_ev[slot] = 0;
+        if (!mtl4_finished(m4, slot)) mtl4_lose(m4, slot);
+    }
+}
+
+// Report a recorded failure, with Metal's own reason when it gives one.
+API_AVAILABLE(macos(26.0))
+static bool mtl4_take_fault(EmlxMtl4State *m4, char *error, size_t capacity) {
+    if (!m4->fault) return true;
+    m4->last_fault = m4->fault;
+    m4->fault = 0;
+    // Feedback is delivered on another thread, possibly after the event.
+    EmlxMtl4Feedback *fb = m4->feedback;
+    NSString *reason = nil;
+    for (int i = 0; i < 1000; ++i) {
+        os_unfair_lock_lock(&fb->lock);
+        reason = fb->reason;
+        fb->reason = nil;
+        bool done = reason || fb->received >= m4->submitted;
+        os_unfair_lock_unlock(&fb->lock);
+        if (done) break;
+        usleep(1000);
+    }
+    NSString *message = [NSString stringWithFormat:@"Metal 4 GPU work did not complete (%@); its output was discarded",
+                                                   reason ?: @"Metal reported no error"];
+    fprintf(stderr, "inferrax: %s [slots 0x%x]\n", message.UTF8String, m4->last_fault);
+    report(error, capacity, message);
+    return false;
+}
+
+// Clear a slot's marks before encoding into it again.
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_arm(EmlxMtl4State *m4, int slot) {
+    uint64_t pending = m4->pending_ev[slot];
+    if (pending) {
+        // An async submission nobody waited for. Do not lose its result.
+        if (pending <= m4->ev_val && (m4->ev.signaledValue >= pending ||
+                                      [m4->ev waitUntilSignaledValue:pending timeoutMS:60000])) {
+            mtl4_collect(m4, pending);
+        } else {
+            m4->pending_ev[slot] = 0;
+            mtl4_lose(m4, slot);
+        }
+    }
+    memset(m4->mark_ptr + slot * Mtl4MarkStride, 0, 8);
+}
+
+// Commit a marked command buffer. The caller signals `ev` afterwards.
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_submit(EmlxMtl4State *m4, id<MTL4CommandBuffer> cb, int slot, MTL4CommitOptions *opts) {
+    m4->pending_ev[slot] = m4->ev_val + 1;
+    if (slot == Mtl4RepairSlot) ++m4->repairs;
+    if (m4->drop_slot == slot + 1) {
+        m4->drop_slot = 0;
+        return;
+    }
+    if (!opts) opts = [MTL4CommitOptions new];
+    EmlxMtl4Feedback *fb = m4->feedback;
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
+        NSError *err = result.error;
+        os_unfair_lock_lock(&fb->lock);
+        ++fb->received;
+        if (err) fb->reason = [NSString stringWithFormat:@"%@, code %ld", err.localizedDescription, (long)err.code];
+        os_unfair_lock_unlock(&fb->lock);
+        if (err) fprintf(stderr, "inferrax: Metal 4 error: %s (code %ld)\n",
+                         err.localizedDescription.UTF8String, (long)err.code);
+    }];
+    ++m4->submitted;
+    id<MTL4CommandBuffer> arr[1] = { cb };
+    [m4->q4 commit:arr count:1 options:opts];
+}
 
 API_AVAILABLE(macos(26.0))
 static inline size_t mtl4_hash_ptr(uintptr_t key, size_t mask) {
@@ -371,6 +517,7 @@ static void mtl4_unregister_state(EmlxMtl4State *m4) {
 }
 - (void)endEncoding {
     if (enc4) {
+        mtl4_mark(state, enc4, slot, true);
         [enc4 endEncoding];
         enc4 = nil;
         cur_pso = nil;
@@ -418,7 +565,10 @@ static EmlxMtl4State *mtl4_state_create(id<MTLDevice> device, size_t uniform_byt
     id<MTLBuffer> uni = [device newBufferWithLength:uniform_bytes
                                             options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     id<MTLSharedEvent> ev = [device newSharedEvent];
-    if (!a0 || !a1 || !c0 || !c1 || !uni || !ev) {
+    id<MTLBuffer> marks = [device newBufferWithLength:Mtl4SlotCount * Mtl4MarkStride
+                                              options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    EmlxMtl4Feedback *feedback = [EmlxMtl4Feedback new];
+    if (!a0 || !a1 || !c0 || !c1 || !uni || !ev || !marks || !feedback) {
         [rset endResidency];
         [q4 removeResidencySet:rset];
         return nil;
@@ -447,9 +597,14 @@ static EmlxMtl4State *mtl4_state_create(id<MTLDevice> device, size_t uniform_byt
     m4->ev = ev;
     m4->ev_val = 0;
     m4->repair_ev_val = 0;
+    m4->marks = marks;
+    m4->mark_ptr = (uint8_t *)marks.contents;
+    m4->feedback = feedback;
+    m4->lost_repairs = [NSMutableIndexSet new];
     if (!m4->res_tab) { return nil; }
 
     (void)mtl4_ensure_resident(m4, uni);
+    (void)mtl4_ensure_resident(m4, marks);
 
     if (with_repair) {
         MTL4ArgumentTableDescriptor *ratd = [MTL4ArgumentTableDescriptor new];
@@ -481,6 +636,7 @@ static EmlxMtl4State *mtl4_state_create(id<MTLDevice> device, size_t uniform_byt
 
 API_AVAILABLE(macos(26.0))
 static inline id<MTL4ComputeCommandEncoder> mtl4_begin_cb(EmlxMtl4State *m4, int slot) {
+    mtl4_arm(m4, slot);
     [m4->alloc[slot] reset];
     [m4->cb[slot] beginCommandBufferWithAllocator:m4->alloc[slot]];
     id<MTL4ComputeCommandEncoder> enc4 = [m4->cb[slot] computeCommandEncoder];
@@ -492,8 +648,10 @@ static inline id<MTL4ComputeCommandEncoder> mtl4_begin_cb(EmlxMtl4State *m4, int
     [enc4 barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
                      beforeStages:(MTLStageDispatch | MTLStageBlit)
                 visibilityOptions:MTL4VisibilityOptionDevice];
+    mtl4_mark(m4, enc4, slot, false);
     m4->enc_adapter->enc4 = enc4;
     m4->enc_adapter->cur_pso = nil;
+    m4->enc_adapter->slot = slot;
     return enc4;
 }
 
@@ -504,15 +662,21 @@ static inline void mtl4_commit_cb(EmlxMtl4State *m4, int slot, MTL4CommitOptions
     }
     [m4->cb[slot] endCommandBuffer];
     mtl4_flush_residency(m4);
-    id<MTL4CommandBuffer> arr[1] = { m4->cb[slot] };
-    if (opts) [m4->q4 commit:arr count:1 options:opts];
-    else [m4->q4 commit:arr count:1];
+    mtl4_submit(m4, m4->cb[slot], slot, opts);
+}
+
+// After `val` was signaled: whether all work up to it really ran.
+API_AVAILABLE(macos(26.0))
+static inline bool mtl4_check(EmlxMtl4State *m4, uint64_t val, char *error, size_t capacity) {
+    mtl4_collect(m4, val);
+    return mtl4_take_fault(m4, error, capacity);
 }
 
 API_AVAILABLE(macos(26.0))
 static inline bool mtl4_signal_and_wait(EmlxMtl4State *m4, uint64_t *waits_counter,
                                         char *error, size_t capacity) {
     uint64_t val = ++m4->ev_val;
+    m4->last_fault = 0;
     [m4->q4 signalEvent:m4->ev value:val];
     if (waits_counter) ++(*waits_counter);
     if (emlx_mtl4_poll_enabled()) {
@@ -530,26 +694,30 @@ static inline bool mtl4_signal_and_wait(EmlxMtl4State *m4, uint64_t *waits_count
             }
             sched_yield();
         }
-        return true;
+        return mtl4_check(m4, val, error, capacity);
     }
     if (![m4->ev waitUntilSignaledValue:val timeoutMS:60000]) {
         report(error, capacity, @"Metal 4 command timed out");
         return false;
     }
-    return true;
+    return mtl4_check(m4, val, error, capacity);
 }
 
 API_AVAILABLE(macos(26.0))
 static inline void mtl4_drain_repair(EmlxMtl4State *m4) {
-    if (m4 && m4->repair_ev_val > 0 && m4->ev.signaledValue < m4->repair_ev_val) {
-        [m4->ev waitUntilSignaledValue:m4->repair_ev_val timeoutMS:60000];
+    if (!m4 || !m4->repair_ev_val) return;
+    if (m4->ev.signaledValue >= m4->repair_ev_val ||
+        [m4->ev waitUntilSignaledValue:m4->repair_ev_val timeoutMS:60000]) {
+        mtl4_collect(m4, m4->repair_ev_val);
     }
 }
 
 API_AVAILABLE(macos(26.0))
 static inline void mtl4_drain_all(EmlxMtl4State *m4) {
-    if (m4 && m4->ev_val > 0 && m4->ev.signaledValue < m4->ev_val) {
-        [m4->ev waitUntilSignaledValue:m4->ev_val timeoutMS:60000];
+    if (!m4 || !m4->ev_val) return;
+    if (m4->ev.signaledValue >= m4->ev_val ||
+        [m4->ev waitUntilSignaledValue:m4->ev_val timeoutMS:60000]) {
+        mtl4_collect(m4, m4->ev_val);
     }
 }
 

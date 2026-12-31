@@ -376,7 +376,7 @@ impl Qwen4 {
         let mut qk_slots = Vec::new();
         for l in &mut self.layers {
             let st = l.block.resident_state()?;
-            if !st.is_clean_for_prefill(pos, 0) {
+            if !st.is_clean_for_prefill(gpu, pos, 0) {
                 return None;
             }
             qk_slots.push(st.qk_slot());
@@ -485,7 +485,7 @@ impl Qwen4 {
         let mut mask: Vec<(bool, bool, bool, bool)> = Vec::with_capacity(self.layers.len());
         for l in &mut self.layers {
             let st = l.block.resident_state()?;
-            if !st.is_clean_for_prefill(pos, 0) {
+            if !st.is_clean_for_prefill(gpu, pos, 0) {
                 return None;
             }
             let mem = st.memory_ptr();
@@ -1996,7 +1996,7 @@ impl Qwen4 {
         w.u8(QWEN4_SSD_V1).usize(self.limit).i32(self.rope_delta).usize(self.layers.len());
         for l in &mut self.layers {
             let st = l.block.resident_state()?;
-            if !st.is_clean_for_prefill(pos, 0) {
+            if !st.is_clean_for_prefill(gpu, pos, 0) {
                 return None;
             }
             st.export_ssd(&mut w, &mut ptrs, &mut lens)?;
@@ -2029,7 +2029,7 @@ impl Qwen4 {
             None => { w.u8(0); }
             Some(m) => {
                 w.u8(1);
-                m.export_ssd(&mut w, &mut ptrs, &mut lens)?;
+                m.export_ssd(gpu, &mut w, &mut ptrs, &mut lens)?;
             }
         }
         let bufs = if ptrs.is_empty() {

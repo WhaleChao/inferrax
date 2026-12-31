@@ -469,6 +469,10 @@ unsafe extern "C" {
         capacity: usize,
     ) -> bool;
     fn emlx_linear_waits(handle: *mut c_void) -> u64;
+    fn emlx_linear_last_repair(handle: *mut c_void) -> u64;
+    fn emlx_linear_repair_lost(handle: *mut c_void, repair: u64, drain: bool) -> bool;
+    #[cfg(test)]
+    fn emlx_linear_inject_fault(handle: *mut c_void, slot: i32, partial: bool) -> bool;
     fn emlx_linear_greedy(handle: *mut c_void, job: *const NativeProjection, inputs: *const *const f32,
         count: usize, tokens: *mut u32, submitted: *mut bool, error: *mut c_char, capacity: usize) -> bool;
     fn emlx_linear_apply_batch(
@@ -905,6 +909,26 @@ impl Linear {
     pub(crate) fn waits(&self) -> u64 {
         // SAFETY: the retained handle remains valid for the lifetime of self.
         unsafe { emlx_linear_waits(self.handle.as_ptr()) }
+    }
+
+    /// Id of the latest background state repair, 0 if there was none.
+    pub(crate) fn last_repair(&self) -> u64 {
+        // SAFETY: the retained handle remains valid for the lifetime of self.
+        unsafe { emlx_linear_last_repair(self.handle.as_ptr()) }
+    }
+
+    /// Whether that repair never completed. `drain` first waits for one in flight.
+    pub(crate) fn repair_lost(&self, repair: u64, drain: bool) -> bool {
+        // SAFETY: the retained handle remains valid for the lifetime of self.
+        repair != 0 && unsafe { emlx_linear_repair_lost(self.handle.as_ptr(), repair, drain) }
+    }
+
+    /// Lose the next submission of a Metal 4 slot (2 is the background repair), or
+    /// only its finish mark. False without a Metal 4 queue.
+    #[cfg(test)]
+    pub(crate) fn inject_fault(&self, slot: i32, partial: bool) -> bool {
+        // SAFETY: the retained handle remains valid for the lifetime of self.
+        unsafe { emlx_linear_inject_fault(self.handle.as_ptr(), slot, partial) }
     }
 
     /// Actual submitted dispatches sharing a matrix across two or more inputs.

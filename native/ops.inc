@@ -2114,11 +2114,15 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
     }
 }
 
+// On failure, `unstarted` tells whether the whole tape can be submitted again:
+// true only if none of it ran. KV compaction in a tape is not idempotent.
 bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                       const Projection *extra_projs, size_t extra_count,
                       const OpsBuf *extra_bufs, size_t extra_buf_count,
                       void *const *slabs, size_t slab_count,
+                      bool force_metal3, bool *unstarted,
                       char *error, size_t capacity) {
+    *unstarted = false;
     if (!handle) {
         report(error, capacity, @"Null Metal handle in emlx_ops_execute");
         return false;
@@ -2175,7 +2179,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
         id<MTLComputeCommandEncoder> enc = nil;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         EmlxMtl4State *m4 = NULL;
-        if (!step_prof && !ops_no_mtl4 && linear->mtl4) {
+        if (!step_prof && !ops_no_mtl4 && !force_metal3 && linear->mtl4) {
             if (@available(macOS 26.0, *)) {
                 m4 = (EmlxMtl4State *)linear->mtl4;
                 if (cmd_count * 512u < m4->u_cap) {
@@ -5363,7 +5367,10 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     return false;
                 }
                 mtl4_commit_cb(m4, 0, nil);
-                if (!mtl4_signal_and_wait(m4, &linear->waits, error, capacity)) return false;
+                if (!mtl4_signal_and_wait(m4, &linear->waits, error, capacity)) {
+                    *unstarted = m4->last_fault == 1u && !mtl4_started(m4, 0);
+                    return false;
+                }
             }
         } else
 #endif

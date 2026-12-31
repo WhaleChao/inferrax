@@ -1866,6 +1866,57 @@ uint64_t emlx_linear_waits(void *handle) {
     return linear->waits;
 }
 
+// Id of the latest background state repair, 0 if there was none.
+uint64_t emlx_linear_last_repair(void *handle) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+    if (linear->mtl4) {
+        if (@available(macOS 26.0, *)) return ((EmlxMtl4State *)linear->mtl4)->repairs;
+    }
+#else
+    (void)handle;
+#endif
+    return 0;
+}
+
+// Whether that repair never completed. `drain` first waits for one in flight.
+bool emlx_linear_repair_lost(void *handle, uint64_t repair, bool drain) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+    if (linear->mtl4) {
+        if (@available(macOS 26.0, *)) {
+            EmlxMtl4State *m4 = (EmlxMtl4State *)linear->mtl4;
+            if (drain) mtl4_drain_repair(m4);
+            return [m4->lost_repairs containsIndex:(NSUInteger)repair];
+        }
+    }
+#else
+    (void)handle;
+    (void)repair;
+    (void)drain;
+#endif
+    return false;
+}
+
+// Tests only: lose the next submission of a Metal 4 slot, or just its finish
+// mark. Returns false without a Metal 4 queue.
+bool emlx_linear_inject_fault(void *handle, int slot, bool partial) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+    if (linear->mtl4) {
+        if (@available(macOS 26.0, *)) {
+            ((EmlxMtl4State *)linear->mtl4)->drop_slot = partial ? -(slot + 1) : slot + 1;
+            return true;
+        }
+    }
+#else
+    (void)handle;
+    (void)slot;
+    (void)partial;
+#endif
+    return false;
+}
+
 static id<MTLBuffer> pool_take(EmlxLinear *linear, size_t bytes) {
     if (linear && linear->priv_pool) {
         id<MTLBuffer> recycled = nil;

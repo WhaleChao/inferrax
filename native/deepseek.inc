@@ -1374,7 +1374,7 @@ bool emlx_ds_v41_read_prefetch(
     if (@available(macOS 26.0, *)) {
         if (linear->mtl4 && st->overlap_mtl4_ev > 0ull) {
             EmlxMtl4State *m4 = (EmlxMtl4State *)linear->mtl4;
-            ready = (m4->ev.signaledValue >= st->overlap_mtl4_ev);
+            ready = m4->ev.signaledValue >= st->overlap_mtl4_ev && mtl4_finished(m4, 1);
         }
     }
 #endif
@@ -3292,7 +3292,7 @@ bool emlx_ds_v41_prefill_wait_attn(void *handle, void *pf_ptr, char *error, size
                     report(error, capacity, @"Prefill Metal 4 attn wait timed out");
                     return false;
                 }
-                return true;
+                return mtl4_check(m4, target, error, capacity);
             }
         }
 #endif
@@ -3328,7 +3328,7 @@ bool emlx_ds_v41_prefill_wait_slot(void *handle, void *pf_ptr, uint32_t slot, ch
                     report(error, capacity, @"Prefill Metal 4 slot wait timed out");
                     return false;
                 }
-                return true;
+                return mtl4_check(m4, target, error, capacity);
             }
         }
 #endif

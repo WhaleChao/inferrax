@@ -146,6 +146,7 @@ impl State {
             }).collect();
             if !jobs.is_empty() {
                 let mut error = [0_u8; 4096];
+                let before = gpu.last_repair();
                 // SAFETY: the exclusive layer borrows keep every destination,
                 // original state and log range live through synchronous repair.
                 let ok = unsafe { emlx_delta_repair(gpu.handle.as_ptr(), jobs.as_ptr(), jobs.len(), keep,
@@ -154,6 +155,8 @@ impl State {
                     for state in &mut layers { state.poisoned = true; }
                     return Err(metal_error(&error));
                 }
+                let repair = gpu.last_repair();
+                if repair != before { for state in &mut layers { state.repair = repair; } }
             }
             for state in &mut layers {
                 if state.shape.conv > 1 { state.qk_slot = 0; }
@@ -197,6 +200,7 @@ impl State {
             weights_buf: s.weights_buf_ptr(),
         }).collect();
         let mut error = [0_u8; 4096];
+        let before = gpu.last_repair();
         // SAFETY: all layer states, backups, logs, KV/QSA/PLE buffers and path stay live for submission.
         let ok = unsafe {
             emlx_tree_accept(
@@ -212,7 +216,10 @@ impl State {
             for state in &mut layers { state.poisoned = true; }
             return Err(metal_error(&error));
         }
+        // An identity path submits nothing.
+        let repair = gpu.last_repair();
         for state in layers {
+            if repair != before { state.repair = repair; }
             if state.shape.conv > 1 { state.qk_slot = 0; }
             state.shape.pos = (start + keep) as u32;
             state.recording = None;

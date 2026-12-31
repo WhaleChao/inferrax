@@ -11,6 +11,7 @@ use std::rc::Rc;
 // Flattened (request, position) rows, not independent sequences. Keep the
 // native status bits, route buffers and Rust pointer tables in agreement.
 pub(crate) const MAX_ROUTED_ROWS: usize = 16;
+const LOST_REPAIR: &str = "a background Metal state repair did not complete";
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
@@ -166,6 +167,9 @@ pub(crate) struct State {
     // The next Delta update reads the preserved prefix, writing only to memory.
     from_backup: bool,
     poisoned: bool,
+    // Latest background repair that wrote this state. It may still be in flight,
+    // so only the next wait shows whether it ran. `restore` must not clear it.
+    repair: u64,
     max_pos: usize,
 }
 
@@ -814,7 +818,7 @@ impl State {
             shape, qsa, weights: Rc::new(weights), weights_buf: None, pool: ptr::null_mut(),
             memory: ptr::null_mut(), backup: ptr::null_mut(),
             qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
-            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
+            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, repair: 0, max_pos: 2048,
         })
     }
 
@@ -827,7 +831,7 @@ impl State {
             shape, qsa, weights, weights_buf, pool: ptr::null_mut(),
             memory: ptr::null_mut(), backup: ptr::null_mut(),
             qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
-            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
+            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, repair: 0, max_pos: 2048,
         }
     }
 
@@ -846,7 +850,11 @@ impl State {
     pub(crate) fn qsa_ptrs_mut(&mut self) -> (*mut *mut c_void, *mut *mut c_void) {
         (&mut self.qsa_raw_k, &mut self.qsa_block_k)
     }
-    pub(crate) fn is_clean_for_prefill(&self, pos: usize, span: usize) -> bool {
+    /// Also waits for a repair in flight, so a damaged state is never copied or extended.
+    pub(crate) fn is_clean_for_prefill(&self, gpu: &Linear, pos: usize, span: usize) -> bool {
+        self.is_clean(pos, span) && !gpu.repair_lost(self.repair, true)
+    }
+    fn is_clean(&self, pos: usize, span: usize) -> bool {
         !self.poisoned
             && !self.from_backup
             && self.recording.is_none()
@@ -887,6 +895,7 @@ impl State {
         self.from_backup = false;
         self.recording = None;
         self.poisoned = false;
+        self.repair = 0;
         self.max_pos = src.max_pos;
     }
     pub(crate) fn restore_prompt_meta(&mut self, pos: usize, qk_slot: u32) {
@@ -895,6 +904,7 @@ impl State {
         self.backup_qk_slot = qk_slot;
         self.from_backup = false;
         self.recording = None;
+        self.repair = 0;
     }
 
     /// Bytes of one interleaved GQA KV token row (mirrors native `gqa_kv_token_bytes`).
@@ -1016,7 +1026,7 @@ impl State {
             return None;
         }
         let (spos, qk_slot, max_pos) = (r.u32()? as usize, r.u32()?, r.usize()?);
-        if spos != pos || max_pos != self.max_pos || pos > self.max_pos || !self.is_clean_for_prefill(0, 0)
+        if spos != pos || max_pos != self.max_pos || pos > self.max_pos || !self.is_clean(0, 0)
             || !self.memory.is_null() || !self.qsa_raw_k.is_null() || !self.qsa_block_k.is_null()
         {
             return None;
@@ -1214,6 +1224,10 @@ impl State {
         let (advanced, output) = unsafe { submit(gpu, &[layer], xs, width, &[], ptr::null_mut()) }
             .inspect_err(|_| self.poisoned = true)?;
         if advanced == 0 { return Err("attention staging capacity exceeded".into()); }
+        if gpu.repair_lost(self.repair, false) {
+            self.poisoned = true;
+            return Err(LOST_REPAIR.into());
+        }
         self.shape.pos += xs.len() as u32;
         if self.shape.conv > 1 {
             self.qk_slot = if self.from_backup { 0 } else { self.qk_slot ^ 1 };
@@ -1755,6 +1769,13 @@ impl State {
                 for row in group { row.failure = Some(error); }
             }
         }
+        // The wait above also covered the repair before this pass. Fail only the
+        // sequence whose state was not repaired.
+        for (r, group) in rows.chunks_mut(span).enumerate() {
+            if layers[..advanced].iter().any(|l| l.states.iter().nth(r).is_some_and(|s| gpu.repair_lost(s.repair, false))) {
+                for row in group { row.failure = Some(LOST_REPAIR); }
+            }
+        }
         {
             let RoutedScratch { ids: ref scratch_ids, scores: ref scratch_scores, selected: ref mut scratch_selected, .. } = *scratch;
             for (li, (layer, slot)) in layers.iter_mut().zip(work.iter()).take(advanced).enumerate() {
@@ -2087,6 +2108,36 @@ mod tests {
                     start += 1;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lost_background_repair_fails_only_its_own_sequence() {
+        let gpu = Linear::new().unwrap();
+        let one = 1_f32.to_le_bytes();
+        let qkv = [one; 3].concat();
+        let jobs = [column(&qkv), column(&one), column(&one), column(&one), column(&one)];
+        let verify = |state: &mut State| {
+            assert!(State::save(&gpu, std::iter::once(&mut *state), 1).unwrap());
+            assert!(State::record(&gpu, std::iter::once(&mut *state), 1, 2, 1 << 20, None));
+            state.steps(&gpu, &jobs, &[&[0.5], &[-1.]], 1, 0.).unwrap();
+            State::accept(&gpu, std::iter::once(state), 1, 2, 1).unwrap();
+        };
+        for partial in [false, true] {
+            let mut states = [scalar_chain(1), scalar_chain(1), scalar_chain(1)];
+            for state in &mut states { state.step(&gpu, &jobs, &[1.], 0, 0.).unwrap(); }
+            let [lost, peer, serial] = &mut states;
+            if !gpu.inject_fault(2, partial) { return; } // no Metal 4 queue here
+            verify(lost);
+            // The peer's own wait is the first to notice, but it must not fail.
+            verify(peer);
+            serial.step(&gpu, &jobs, &[0.5], 1, 0.).unwrap();
+            assert!(!lost.is_clean_for_prefill(&gpu, 2, 0), "a damaged state must not be cached");
+            assert!(peer.is_clean_for_prefill(&gpu, 2, 0));
+            assert_eq!(lost.step(&gpu, &jobs, &[1.], 2, 0.).unwrap_err(), LOST_REPAIR);
+            lost.restore(2);
+            assert_eq!(lost.step(&gpu, &jobs, &[1.], 2, 0.).unwrap_err(), LOST_REPAIR, "restore cannot undo it");
+            assert_eq!(peer.step(&gpu, &jobs, &[1.], 2, 0.).unwrap(), serial.step(&gpu, &jobs, &[1.], 2, 0.).unwrap());
         }
     }
 

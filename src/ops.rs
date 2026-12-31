@@ -582,6 +582,8 @@ unsafe extern "C" {
         extra_buf_count: usize,
         slabs: *const *mut c_void,
         slab_count: usize,
+        force_metal3: bool,
+        unstarted: *mut bool,
         error: *mut c_char,
         capacity: usize,
     ) -> bool;
@@ -2669,6 +2671,16 @@ impl OpsTape {
         if self.cmds.is_empty() {
             return Ok(());
         }
+        let mut unstarted = false;
+        match self.submit(gpu, slabs, false, &mut unstarted) {
+            // No dispatch ran. Retry this tape once via the status-checked Metal 3
+            // queue. Never replay a partial tape: KV compaction isn't idempotent.
+            Err(_) if unstarted => self.submit(gpu, slabs, true, &mut unstarted),
+            result => result,
+        }
+    }
+
+    fn submit(&self, gpu: &Linear, slabs: &[*mut c_void], force_metal3: bool, unstarted: &mut bool) -> Result<(), String> {
         let mut err = [0u8; 512];
         let ok = unsafe {
             emlx_ops_execute(
@@ -2681,6 +2693,8 @@ impl OpsTape {
                 self.extra_bufs.len(),
                 if slabs.is_empty() { ptr::null() } else { slabs.as_ptr() },
                 slabs.len(),
+                force_metal3,
+                unstarted,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
@@ -4271,6 +4285,33 @@ mod tests {
                 assert!(diff < 2e-5, "attn_residual_norm count={count} S={s_total} q={q} diff={diff}");
             }
         }
+    }
+
+    #[test]
+    fn ops_skipped_work_is_retried_and_partial_work_is_refused() {
+        // Without the check, a skipped tape leaves row zero at the prefill winner
+        // and all other speculative rows at their zero-initialized values.
+        let gpu = Linear::new().expect("Metal device");
+        let mut winners = OpsBuffer::new(&gpu, 16, true).unwrap();
+        winners.as_mut_slice::<u32>(4).copy_from_slice(&[328, 0, 0, 0]);
+        let mut fresh = OpsBuffer::new(&gpu, 16, true).unwrap();
+        fresh.as_mut_slice::<u32>(4).copy_from_slice(&[19669, 7, 13, 23]);
+        let mut tape = OpsTape::default();
+        tape.copy_buf(fresh.as_buf(), winners.as_buf(), 16);
+        if !gpu.inject_fault(0, false) { return; } // no Metal 4 queue here
+        let waits = gpu.waits();
+        tape.execute(&gpu, &[]).unwrap();
+        assert_eq!(gpu.waits() - waits, 2, "one lost submission and one retry");
+        assert_eq!(winners.as_slice::<u32>(4), &[19669, 7, 13, 23]);
+
+        // A partially executed tape may have already compacted the KV tree.
+        // Never replay it or publish a result, even when the queue signaled.
+        assert!(gpu.inject_fault(0, true));
+        let waits = gpu.waits();
+        let err = tape.execute(&gpu, &[]).unwrap_err();
+        assert!(err.contains("did not complete"), "{err}");
+        assert_eq!(gpu.waits() - waits, 1, "a partial tape must not run again");
+        tape.execute(&gpu, &[]).unwrap();
     }
 
     #[test]
