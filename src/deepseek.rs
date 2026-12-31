@@ -3670,6 +3670,8 @@ impl GpuDeepSeekV41 {
         emit_greedy: bool,
         save_verify_backup: bool,
         capture_main_hidden: bool,
+        // Also return `[count, vocab]` scores next to the greedy tokens.
+        keep_logits: bool,
     ) -> Result<(Vec<f32>, Vec<u32>, Vec<f32>), String> {
         let count = tokens.len();
         let n_layers = self.cfg.n_layers;
@@ -3688,6 +3690,8 @@ impl GpuDeepSeekV41 {
         self.moe_ids_host.resize(n_layers * count * top_k, 0);
         let mut out_logits = if run_head && !emit_greedy {
             vec![0.0f32; self.cfg.vocab_size]
+        } else if run_head && keep_logits {
+            vec![0.0f32; count * self.cfg.vocab_size]
         } else {
             Vec::new()
         };
@@ -3900,7 +3904,7 @@ impl GpuDeepSeekV41 {
                         &mut stop_layer,
                         status_host.as_mut_ptr(),
                         moe_ids_host.as_mut_ptr(),
-                        if run_head && !emit_greedy && is_last { out_logits.as_mut_ptr() } else { ptr::null_mut() },
+                        if !out_logits.is_empty() && is_last { out_logits.as_mut_ptr() } else { ptr::null_mut() },
                         if run_head && emit_greedy && is_last { out_greedy.as_mut_ptr() } else { ptr::null_mut() },
                         ptr::null_mut(),
                         error_buf.as_mut_ptr().cast(),
@@ -5683,6 +5687,7 @@ impl GpuDeepSeekV41 {
                 is_last && emit_greedy,
                 false,
                 need_cap,
+                false,
             )?;
             if let Some(ref mut eng) = self.engram {
                 eng.commit_tokens(chunk);
@@ -5900,11 +5905,12 @@ impl GpuDeepSeekV41 {
         Ok(out_drafts)
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start_pos: usize,
+        selector: Option<&mut crate::sampling::TokenSelector>,
     ) -> Result<(Vec<u32>, usize), String> {
         self.flush_pending_mtp_sync(c)?;
         let max_verify = self.cfg.window_size.min(V41_MAX_VERIFY);
@@ -5916,7 +5922,8 @@ impl GpuDeepSeekV41 {
             ));
         }
         let mtp_on = self.mtp.as_ref().is_some_and(|m| m.active);
-        let (_, target_ids, _) = self.run_span(
+        let sampled = selector.as_ref().is_some_and(|s| s.needs_logits());
+        let (logits, target_ids, _) = self.run_span(
             c,
             tokens,
             start_pos,
@@ -5924,14 +5931,12 @@ impl GpuDeepSeekV41 {
             true,
             true,
             mtp_on,
+            sampled,
         )?;
-        let accepted = target_ids
-            .iter()
-            .zip(&tokens[1..])
-            .take_while(|(a, b)| a == b)
-            .count();
-        let keep = accepted + 1;
-        let emitted = target_ids[..keep].to_vec();
+        let vocab = self.cfg.vocab_size;
+        let emitted = crate::sampling::Window { greedy: &target_ids, logits: &logits, stride: vocab, vocab }
+            .linear(0, tokens, selector)?;
+        let keep = emitted.len();
 
         // Commit ONLY the accepted `[0..keep]` tokens to Engram history!
         if let Some(ref mut eng) = self.engram {
@@ -6636,14 +6641,15 @@ impl DeepSeek {
         }
     }
 
-    pub(crate) fn verify_greedy(
+    pub(crate) fn verify(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start_pos: usize,
+        selector: Option<&mut crate::sampling::TokenSelector>,
     ) -> Result<(Vec<u32>, usize), String> {
         match &mut self.engine {
-            DeepSeekEngine::V41(g) => g.verify_greedy(c, tokens, start_pos),
+            DeepSeekEngine::V41(g) => g.verify(c, tokens, start_pos, selector),
             DeepSeekEngine::V3(_) => Err("DeepSeek-V3 speculative verify unsupported".into()),
         }
     }

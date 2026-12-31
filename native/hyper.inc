@@ -12,8 +12,10 @@ typedef struct {
     void *norm_buf;
     const Projection *lm_head;
     uint32_t *tokens;
+    Candidate *candidates;
     float *hidden;
     float *pre_mixer;
+    uint32_t top_k;
     float eps;
     bool head_last_only;
     bool need_hidden;
@@ -63,8 +65,9 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
         tail->up->layout.bits == 4 && tail->up->layout.group == 64 && tail->up->layout.format == 2;
     if (!plan_direct(tail->up, count, scratch_cursor, limit, &up_s)) return false;
 
-    // Optionally plan packed greedy lm_head reusing scratch_cursor (after up/mix finish).
+    // Optionally plan a packed lm_head reusing scratch_cursor (after up/mix finish).
     Slice head_s = {0};
+    SampleScratch sample_s = {0};
     size_t winners_off = 0, tiles = 0;
     size_t head_count = tail->head_last_only ? sequences : count;
     bool run_head = false;
@@ -74,7 +77,9 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
             uint32_t vocab = (uint32_t)tail->lm_head->rows;
             tiles = (vocab + 511) / 512;
             typedef struct { uint32_t score, id; } Winner;
-            if (region(&head_s.end, head_count * tiles, sizeof(Winner), limit, &winners_off)) {
+            if (tail->top_k) {
+                run_head = tail->candidates && plan_sample(vocab, tail->top_k, head_count, head_s.end, limit, &sample_s);
+            } else if (region(&head_s.end, head_count * tiles, sizeof(Winner), limit, &winners_off)) {
                 run_head = true;
             }
         }
@@ -217,14 +222,20 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
         }
         uint32_t vocab = (uint32_t)tail->lm_head->rows;
         if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfLmHead); encoder = *encoder_ref; }
-        project(linear, encoder, tail->lm_head, head_s, 0, vocab, head_count);
+        // Match head_logits (submit_batches) for sampling, including its
+        // reduction precision. Greedy retains its existing fast projection.
+        project_opts(linear, encoder, tail->lm_head, head_s, 0, vocab, head_count, !tail->top_k);
         if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfGreedy); encoder = *encoder_ref; }
         else staging_barrier(linear, encoder);
-        [encoder setComputePipelineState:linear->pipelines[GreedyTiles]];
-        [encoder setBuffer:staging offset:head_s.result atIndex:0];
-        [encoder setBuffer:staging offset:winners_off atIndex:1];
-        [encoder setBytes:&vocab length:sizeof(vocab) atIndex:2];
-        [encoder dispatchThreadgroups:MTLSizeMake(tiles, head_count, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+        if (tail->top_k) {
+            winners_off = encode_sample(linear, encoder, head_s.result, vocab, tail->top_k, head_count, sample_s);
+        } else {
+            [encoder setComputePipelineState:linear->pipelines[GreedyTiles]];
+            [encoder setBuffer:staging offset:head_s.result atIndex:0];
+            [encoder setBuffer:staging offset:winners_off atIndex:1];
+            [encoder setBytes:&vocab length:sizeof(vocab) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(tiles, head_count, 1) threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+        }
         if (head_count > 1) ++linear->batched_dispatches;
     }
 

@@ -5,6 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod support;
+
 struct Rng(u64);
 impl Rng {
     fn next_u32(&mut self) -> u32 {
@@ -1374,6 +1376,12 @@ fn inkling2_dspark_speculative_and_conv_rollback_bit_exact_parity() {
             mix_toks, ref_toks,
             "Partial-acceptance conv rollback diverged from ordinary greedy (mode={mode:?})"
         );
+
+        // 4) Sampled requests draft with DSpark too.
+        support::assert_drafting_keeps_samples(&format!("inkling2 dspark {mode:?}"), false, &[prompt.clone()], 16, |drafting| {
+            let lookahead = if drafting { block_size - 1 } else { 0 };
+            inferrax::scheduler::Scheduler::with_lookahead(&ckpt, 1, 1024, lookahead).unwrap()
+        });
     }
 }
 
@@ -2194,6 +2202,18 @@ fn inkling2_batched_decode_and_verify_bit_exact_parity() {
                         got[i], serial[i],
                         "batched dflash2 verify mismatch looped={looped} mode={mode:?} seq={i}"
                     );
+                }
+
+                // (c) Sampled: tree checks when alone, batched linear checks otherwise.
+                for n in [1, 3] {
+                    let tag = format!("inkling2 looped={looped} {mode:?} x{n}");
+                    support::assert_drafting_keeps_samples(&tag, false, &prompts[..n], 12, |drafting| {
+                        if drafting {
+                            inferrax::scheduler::Scheduler::with_dflash2(&ckpt, &draft, n, 512, 3).unwrap()
+                        } else {
+                            inferrax::scheduler::Scheduler::new(&ckpt, n, 512).unwrap()
+                        }
+                    });
                 }
             }
         }

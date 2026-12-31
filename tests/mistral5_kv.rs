@@ -2,6 +2,8 @@ use inferrax::{Checkpoint, KvCacheMode, greedy_token, kv_store::{KvStore, KvStor
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
+mod support;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -285,6 +287,23 @@ fn greedy_cont(dec: &mut inferrax::Decoder<'_>, first_logits: Vec<f32>, steps: u
         }
     }
     out
+}
+
+/// Sampled requests draft with MTP too, alone and batched.
+#[test]
+fn mistral5_drafting_does_not_change_sampled_output() {
+    let f = build_mistral5_fixture(true);
+    let mut ckpt = f.open();
+    ckpt.set_shared_cache_bytes(128 << 20);
+    ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+    let prompts: Vec<Vec<u32>> = (0..2)
+        .map(|s| (0..20).map(|i| ((i * 5 + i / 3 + s * 3 + 1) % 8) as u32).collect())
+        .collect();
+    for n in [1, 2] {
+        support::assert_drafting_keeps_samples(&format!("mistral5 x{n}"), true, &prompts[..n], 12, |drafting| {
+            inferrax::scheduler::Scheduler::with_lookahead(&ckpt, n, 256, if drafting { 3 } else { 0 }).unwrap()
+        });
+    }
 }
 
 #[test]

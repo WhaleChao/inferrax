@@ -557,6 +557,16 @@ impl Scratch {
         self.logits_rows = next;
         Ok(())
     }
+
+    /// Choices after a verification pass that kept `kept_rows` rows of scores.
+    fn window<'a>(&'a self, cfg: &MuseGlimmerConfig, greedy: &'a [u32], kept_rows: usize) -> crate::sampling::Window<'a> {
+        crate::sampling::Window {
+            greedy,
+            logits: self.logits.as_slice::<f32>(kept_rows * cfg.vocab),
+            stride: cfg.vocab,
+            vocab: cfg.unpadded_vocab,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -570,7 +580,7 @@ struct PendingTreeAccept {
 enum ChunkMode {
     Advance,
     EmitLast { need_logits: bool },
-    VerifyAll,
+    VerifyAll { keep_logits: bool },
 }
 
 pub(crate) struct MuseGlimmerPromptSnap {
@@ -1266,7 +1276,7 @@ impl MuseGlimmer {
                 .min(128);
             self.scratch.ensure_splits(gpu, &self.cfg, need_splits)?;
         }
-        if mode == ChunkMode::VerifyAll {
+        if matches!(mode, ChunkMode::VerifyAll { .. }) {
             self.scratch.ensure_logits_rows(gpu, &self.cfg, count)?;
         }
         self.ensure_kv_cap(gpu, base_pos + count, base_pos)?;
@@ -1371,7 +1381,7 @@ impl MuseGlimmer {
             } else {
                 match mode {
                     ChunkMode::Advance => (None, false, false),
-                    ChunkMode::VerifyAll => (Some(self.final_norm.as_buf()), false, true),
+                    ChunkMode::VerifyAll { .. } => (Some(self.final_norm.as_buf()), false, true),
                     ChunkMode::EmitLast { .. } => (Some(self.final_norm.as_buf()), true, true),
                 }
             };
@@ -1433,7 +1443,7 @@ impl MuseGlimmer {
         let encode_head = |tape: &mut OpsTape, lm_head: NativeProjection, scratch: &Scratch, cfg: &MuseGlimmerConfig| {
             match mode {
                 ChunkMode::Advance => {}
-                ChunkMode::VerifyAll => {
+                ChunkMode::VerifyAll { keep_logits } => {
                     tape.lm_head_batch_prepped(
                         lm_head,
                         scratch.x_norm.as_buf(),
@@ -1451,6 +1461,7 @@ impl MuseGlimmer {
                         false,
                         cfg.final_logit_softcap,
                         n_tiles,
+                        keep_logits,
                     );
                 }
                 ChunkMode::EmitLast { need_logits } => {
@@ -1526,7 +1537,7 @@ impl MuseGlimmer {
             return Ok((Vec::new(), Vec::new(), captured));
         }
 
-        let n_rows = if mode == ChunkMode::VerifyAll { count } else { 1 };
+        let n_rows = if matches!(mode, ChunkMode::VerifyAll { .. }) { count } else { 1 };
         let wids = self.scratch.win_ids.as_slice::<u32>(n_rows * n_tiles);
         let wvals = self.scratch.win_vals.as_slice::<f32>(n_rows * n_tiles);
         let mut winners = Vec::with_capacity(n_rows);
@@ -1656,12 +1667,13 @@ impl MuseGlimmer {
     /// Linear speculative verification (`1..=16` tokens) with zero rollback replay cost
     /// (sliding ring `kv_cap >= sliding_window + PREFILL_CHUNK` ensures rejected slots never
     /// collide with live entries).
-    pub(crate) fn verify_greedy_capturing(
+    pub(crate) fn verify_capturing(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start_pos: usize,
         capture_layers: Option<&[usize]>,
+        selector: Option<&mut crate::sampling::TokenSelector>,
     ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
         if tokens.is_empty() || tokens.len() > MAX_VERIFY_TOKENS {
             return Err(format!(
@@ -1676,25 +1688,19 @@ impl MuseGlimmer {
                 self.limit
             ));
         }
-        let (_, mut ids, mut captured) = self.run_chunk_gpu(
+        let sampled = selector.as_ref().is_some_and(|s| s.needs_logits());
+        let (_, greedy, mut captured) = self.run_chunk_gpu(
             c,
             tokens,
             start_pos,
-            ChunkMode::VerifyAll,
+            ChunkMode::VerifyAll { keep_logits: sampled },
             capture_layers,
             0,
             None,
         )?;
-        let accepted = ids
-            .iter()
-            .zip(&tokens[1..])
-            .take_while(|(a, b)| a == b)
-            .count();
-        let keep = accepted + 1;
-        ids.truncate(keep);
-        if capture_layers.is_some() {
-            captured.truncate(keep);
-        }
+        let kept_rows = if sampled { tokens.len() } else { 0 };
+        let ids = self.scratch.window(&self.cfg, &greedy, kept_rows).linear(0, tokens, selector)?;
+        captured.truncate(ids.len());
         Ok((ids, 0, captured))
     }
 
@@ -1708,6 +1714,7 @@ impl MuseGlimmer {
         parents: &[i8],
         start_pos: usize,
         capture_layers: Option<&[usize]>,
+        mut selector: Option<&mut crate::sampling::TokenSelector>,
     ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
         if tokens.len() != parents.len() || !(2..=MAX_VERIFY_TOKENS).contains(&tokens.len()) {
             return Err("invalid muse_glimmer speculative tree window".into());
@@ -1727,17 +1734,19 @@ impl MuseGlimmer {
             depths: tree.depth,
             anc_mask: tree.anc_mask,
         };
+        let sampled = selector.as_ref().is_some_and(|s| s.needs_logits());
         let (_, target_ids, mut captured) = self.run_chunk_gpu(
             c,
             tokens,
             start_pos,
-            ChunkMode::VerifyAll,
+            ChunkMode::VerifyAll { keep_logits: sampled },
             capture_layers,
             0,
             Some(&ops_tree),
         )?;
 
-        // Walk root (0) along target greedy predictions.
+        // Walk root (0) along the target's own choices.
+        let window = self.scratch.window(&self.cfg, &target_ids, if sampled { tokens.len() } else { 0 });
         let mut path_arr = [0u8; 16];
         let mut keep = 0usize;
         let mut emitted = Vec::with_capacity(tokens.len());
@@ -1745,7 +1754,7 @@ impl MuseGlimmer {
         path_arr[keep] = 0;
         keep += 1;
         loop {
-            let pred = target_ids[cur];
+            let pred = window.pick(cur, selector.as_deref_mut())?;
             emitted.push(pred);
             if let Some(child) =
                 (cur + 1..tokens.len()).find(|&j| parents[j] as usize == cur && tokens[j] == pred)
@@ -2188,6 +2197,8 @@ impl MuseGlimmer {
         rows: &mut [(&mut Self, &[u32], usize)],
         capture_layers: Option<&[usize]>,
         emit_greedy: bool,
+        // One per row when verifying, or empty to take every argmax.
+        selectors: &mut [Option<crate::sampling::TokenSelector>],
     ) -> Result<(Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>), String> {
         let total_tokens: usize = rows.iter().map(|(_, t, _)| t.len()).sum();
         if rows.is_empty()
@@ -2290,6 +2301,8 @@ impl MuseGlimmer {
             return Err("non-finite muse_glimmer batch token embedding".into());
         }
 
+        let keep_logits = emit_greedy && selectors.iter().flatten().any(|s| s.needs_logits());
+        let row_tokens: Vec<&[u32]> = rows.iter().map(|row| row.1).collect();
         let first = &mut *rows[0].0;
         first.scratch.ensure_cap(gpu, &cfg, total_tokens)?;
         first.scratch.ensure_batch_rows(gpu, &cfg, total_tokens, max_splits)?;
@@ -2628,6 +2641,7 @@ impl MuseGlimmer {
                     false,
                     cfg.final_logit_softcap,
                     n_tiles,
+                    keep_logits,
                 );
                 first.tape.execute(gpu, &[])?;
                 first.tape.clear();
@@ -2654,6 +2668,7 @@ impl MuseGlimmer {
                     false,
                     cfg.final_logit_softcap,
                     n_tiles,
+                    keep_logits,
                 );
                 first.tape.execute(gpu, &[])?;
                 first.tape.clear();
@@ -2695,6 +2710,15 @@ impl MuseGlimmer {
         } else {
             for _ in &row_spans {
                 all_ids.push(Vec::new());
+            }
+        }
+
+        if keep_logits {
+            let window = first.scratch.window(&cfg, &[], total_tokens);
+            for (i, selector) in selectors.iter_mut().enumerate() {
+                if let Some(s) = selector.as_mut().filter(|s| s.needs_logits()) {
+                    all_ids[i] = window.linear(row_spans[i].0, row_tokens[i], Some(s))?;
+                }
             }
         }
 

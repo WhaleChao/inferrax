@@ -1,4 +1,4 @@
-use inferrax::{Checkpoint, scheduler::{Event, Scheduler, SchedulerOptions}};
+use inferrax::{Checkpoint, GenerationControls, SamplingParams, ToolCallMarkers, ToolNameGrammar, scheduler::{Event, Scheduler, SchedulerOptions}};
 use serde_json::json;
 use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
@@ -209,6 +209,59 @@ fn scheduler_greedy_ties_choose_first_vocabulary_entry() {
     s.submit("tie", vec![1], 3).unwrap();
     assert_eq!(tokens(&s.tick().unwrap()), vec![("tie", 0, true)]);
     assert!(s.is_empty());
+}
+
+#[test]
+fn scheduler_samples_per_request_and_repeats_a_seed() {
+    // All logits are equal, so greedy always picks token 0 and sampling is uniform.
+    let f = Fixture::with_head(64, &[], false, &[0.;6]);
+    let c = f.open();
+    let run = |seeds: &[Option<u64>]| -> Vec<Vec<u32>> {
+        let mut s = Scheduler::new(&c, 4, 8).unwrap();
+        for (i, &seed) in seeds.iter().enumerate() {
+            let sampling = match seed {
+                Some(_) => SamplingParams { temperature: 1.0, seed, ..SamplingParams::GREEDY },
+                None => SamplingParams::GREEDY,
+            };
+            let controls = GenerationControls { sampling, ..Default::default() };
+            s.submit_with_controls(&i.to_string(), vec![1], 24, &[], None, controls).unwrap();
+        }
+        let events = drain(&mut s);
+        assert!(events.iter().all(|e| e.error.is_none()), "{events:?}");
+        (0..seeds.len()).map(|i| events.iter().filter(|e| e.id == i.to_string())
+            .filter_map(|e| e.token).collect()).collect()
+    };
+    let out = run(&[Some(1), None, Some(2), Some(1)]);
+    assert_eq!(out[1], [0; 24], "a greedy peer is unaffected");
+    assert_eq!(out[0], out[3]);
+    assert_ne!(out[0], out[2]);
+    assert!((0..3).all(|t| out[0].contains(&t)), "{:?}", out[0]);
+    assert_eq!(run(&[Some(1)])[0], out[0], "batching must not change a seeded result");
+
+    let mut s = Scheduler::new(&c, 1, 8).unwrap();
+    let sampling = SamplingParams { temperature: f32::NAN, ..SamplingParams::GREEDY };
+    assert!(s.submit_with_controls("bad", vec![1], 1, &[], None, GenerationControls { sampling, ..Default::default() }).is_err());
+}
+
+#[test]
+fn scheduler_restricts_tokens_after_a_tool_marker() {
+    let f = Fixture::new(32, &[], false);
+    let c = f.open();
+    let markers = ToolCallMarkers { open: 1, close: None, think_open: None, think_close: None };
+    // The model always repeats token 1. Only "ab" (tokens 0, 2) may follow it.
+    let grammar = ToolNameGrammar::build(markers, &["ab".into()], |t| match t {
+        "a" => Some(0),
+        "b" => Some(2),
+        _ => None,
+    }).unwrap();
+    let mut s = Scheduler::new(&c, 2, 8).unwrap();
+    let controls = GenerationControls { tool_names: Some(std::sync::Arc::new(grammar)), ..Default::default() };
+    s.submit_with_controls("tool", vec![1], 3, &[], None, controls).unwrap();
+    s.submit("free", vec![1], 3).unwrap();
+    let events = drain(&mut s);
+    let of = |id: &str| events.iter().filter(|e| e.id == id).filter_map(|e| e.token).collect::<Vec<_>>();
+    assert_eq!(of("free"), [1, 1, 1]);
+    assert_eq!(of("tool"), [1, 0, 2]);
 }
 
 #[test]
@@ -630,6 +683,33 @@ fn scheduler_ssd_prefix_cache_restores_across_restart_bit_for_bit() {
     assert_eq!(disk.hits, 3);
     assert_eq!(disk.tokens_restored, 8 + 6 + 2);
     assert_eq!(disk.corrupt, 0);
+}
+
+#[test]
+fn scheduler_ssd_prefix_cache_survives_a_change_at_the_end_of_the_tool_list() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("inner");
+    let p1 = vec![0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1];
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        s.set_disk_interval(4);
+        // The system+tools block ends at 14, so the inner save is at 12.
+        s.submit_with_checkpoints("t1", p1.clone(), 3, &[14]).unwrap();
+        let out: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c, &p1, 3));
+        s.flush_disk_cache();
+    }
+
+    // The block changes at 13: the save at 14 no longer matches, the one at 12 does.
+    let mut s = disk_scheduler(&c, &dir, 0);
+    s.set_disk_interval(4);
+    let mut p2 = p1.clone();
+    p2[13] = 0;
+    let l = s.submit_with_checkpoints("t2", p2.clone(), 3, &[14]).unwrap();
+    assert_eq!(l.disk_tokens, 12);
+    let out: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out, cold(&c, &p2, 3));
 }
 
 #[test]

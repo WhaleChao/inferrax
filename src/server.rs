@@ -14,7 +14,8 @@
 //! - `POST /v1/messages/count_tokens` (Anthropic token counter)
 
 use crate::{
-    ActQuantMode, Checkpoint, DFlash2, QuantFormat,
+    ActQuantMode, Checkpoint, DFlash2, GenerationControls, QuantFormat, SamplingParams, ToolCallMarkers,
+    ToolNameGrammar,
     harness::{
         Harness, HarnessMessage, HarnessOutput, HarnessProtocol, HarnessServerMeta,
         HarnessToolCall, resolve_harness,
@@ -848,6 +849,130 @@ impl ChatTokenizer {
             .map_err(|e| format!("encoding text: {e}"))
     }
 
+    /// The single token that decodes to exactly `text`, if the vocabulary has one.
+    fn token_for_text(&self, text: &str) -> Option<u32> {
+        self.tokenizer
+            .token_to_id(&byte_level_text(text))
+            .or_else(|| self.tokenizer.token_to_id(text))
+            .filter(|&id| self.tokenizer.decode(&[id], false).is_ok_and(|s| s == text))
+    }
+
+    /// Restriction of generated tool names to `tools`, for templates that open a call
+    /// with one control token. DeepSeek and Muse open calls with ordinary text, so
+    /// only the output parser rejects undeclared names there.
+    fn tool_name_grammar(&self, tools: &[ToolSpec]) -> Option<Arc<ToolNameGrammar>> {
+        let quoted = |t: &ToolSpec| Value::from(t.name.as_str()).to_string();
+        let (markers, headers): (ToolCallMarkers, Vec<String>) = match self.kind {
+            TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::ChatMl => {
+                let mut headers: Vec<String> = tools.iter().map(|t| format!("\n<function={}>", t.name)).collect();
+                if self.kind == TemplateKind::ChatMl {
+                    // Older ChatML models were trained on JSON calls.
+                    headers.extend(tools.iter().map(|t| format!("\n{{\"name\": {}", quoted(t))));
+                }
+                let markers = ToolCallMarkers {
+                    open: self.tokenizer.token_to_id("<tool_call>")?,
+                    close: Some(self.tokenizer.token_to_id("</tool_call>")?),
+                    think_open: self.think_open,
+                    think_close: self.think_close,
+                };
+                (markers, headers)
+            }
+            TemplateKind::Mistral => {
+                self.mistral_args?;
+                let markers = ToolCallMarkers {
+                    open: self.mistral_tool_calls?,
+                    close: None,
+                    think_open: self.mistral_think_open,
+                    think_close: self.mistral_think_close,
+                };
+                (markers, tools.iter().map(|t| format!("{}[ARGS]", t.name)).collect())
+            }
+            TemplateKind::Inkling2 => {
+                let markers = ToolCallMarkers {
+                    open: self.ink_content_tool_json?,
+                    close: self.ink_end_msg,
+                    think_open: self.ink_content_thinking,
+                    think_close: self.ink_end_msg,
+                };
+                (markers, tools.iter().map(|t| format!("{{\"name\":{}", quoted(t))).collect())
+            }
+            _ => return None,
+        };
+        ToolNameGrammar::build(markers, &headers, |text| self.token_for_text(text)).map(Arc::new)
+    }
+
+    /// Whether a system message can add tools mid-chat without changing earlier tokens.
+    /// Raw prompts have no tools, and Mistral templates without a system block move
+    /// system text into a later user message.
+    fn supports_dynamic_tools(&self) -> bool {
+        match self.kind {
+            TemplateKind::Raw => false,
+            TemplateKind::Mistral => self.mistral_sys_open.is_some() && self.mistral_sys_close.is_some(),
+            _ => true,
+        }
+    }
+
+    /// Write the tools that system messages add mid-chat (`{"role": "system", "tools": [...]}`)
+    /// into those messages, so the tool list at the top and the cached prompt stay the same.
+    /// `messages` must be parsed from `body`. Returns every tool the model may call.
+    fn announce_tools(
+        &self,
+        body: &Value,
+        messages: &mut [ChatMessage],
+        tools: &[ToolSpec],
+        choice: &ToolChoice,
+    ) -> Vec<ToolSpec> {
+        let mut callable = tools.to_vec();
+        let items = body.get("messages").and_then(Value::as_array).into_iter().flatten();
+        // Parsing keeps one message per item and only ever reorders tool results.
+        for (item, msg) in items.zip(messages) {
+            if !matches!(msg.role.as_str(), "system" | "developer") {
+                continue;
+            }
+            let added = parse_openai_tools(item.get("tools"));
+            if added.is_empty() {
+                continue;
+            }
+            if *choice != ToolChoice::None {
+                if !msg.content.is_empty() {
+                    msg.content.push_str("\n\n");
+                }
+                msg.content.push_str(&self.render_added_tools(&added, callable.is_empty()));
+            }
+            for tool in added {
+                match callable.iter_mut().find(|t| t.name == tool.name) {
+                    Some(known) => *known = tool,
+                    None => callable.push(tool),
+                }
+            }
+        }
+        callable
+    }
+
+    /// Definitions in the format this template uses at the top of the prompt. The call
+    /// instructions are repeated only if the prompt has none yet (`first`).
+    fn render_added_tools(&self, added: &[ToolSpec], first: bool) -> String {
+        let lines = |spec: fn(&ToolSpec) -> Value| {
+            added.iter().map(|t| template_json(&spec(t))).collect::<Vec<_>>().join("\n")
+        };
+        let definitions = match self.kind {
+            TemplateKind::Qwen4 | TemplateKind::ChatMl if first => return render_qwen_tools(added),
+            TemplateKind::Qwen35 if first => return render_qwen35_tools(added),
+            TemplateKind::MuseGlimmer if first => return render_muse_tool_defs(added),
+            TemplateKind::DeepSeekV41 if first => return render_deepseek_v41_tools(added),
+            TemplateKind::Qwen4 | TemplateKind::ChatMl | TemplateKind::Qwen35 => {
+                format!("<tools>\n{}\n</tools>", lines(tool_spec_json))
+            }
+            TemplateKind::MuseGlimmer => {
+                added.iter().map(render_muse_fn_line).collect::<String>().trim_start().to_owned()
+            }
+            TemplateKind::DeepSeekV41 => lines(tool_function_json),
+            TemplateKind::Inkling2 => render_inkling2_tools(added),
+            TemplateKind::Mistral | TemplateKind::Raw => render_mistral_tools_json(added),
+        };
+        format!("The following tools are now available. Call them like any other tool:\n\n{definitions}")
+    }
+
     #[cfg(test)]
     fn decode_ids(&self, ids: &[u32]) -> Result<String, String> {
         self.decode_ids_mode(ids, true)
@@ -1500,17 +1625,6 @@ impl ChatTokenizer {
                 let end_samp = self.ink_end_sampling;
 
                 if !effective_tools.is_empty() {
-                    let specs: Vec<Value> = effective_tools
-                        .iter()
-                        .map(|t| {
-                            json!({
-                                "description": t.description,
-                                "name": t.name,
-                                "parameters": t.parameters,
-                                "type": "function",
-                            })
-                        })
-                        .collect();
                     ids.push(m_sys);
                     ids.extend(self.encode_plain("tool_declare")?);
                     if let Some(cx) = c_xml {
@@ -1518,7 +1632,7 @@ impl ChatTokenizer {
                     } else {
                         ids.push(c_text);
                     }
-                    ids.extend(self.encode_plain(&serde_json::to_string(&specs).unwrap_or_default())?);
+                    ids.extend(self.encode_plain(&render_inkling2_tools(effective_tools))?);
                     ids.push(end_msg);
                     boundaries.push(ids.len());
                 }
@@ -1619,7 +1733,10 @@ impl ChatTokenizer {
                                 // Match Inkling-2 `chat_template.jinja` exact key order:
                                 // `{"name":...,"args":{...}}` with `args` keys sorted.
                                 let args_val: Value = match serde_json::from_str::<Value>(&tc.arguments_json) {
-                                    Ok(Value::Object(map)) => Value::Object(map),
+                                    Ok(Value::Object(mut map)) => {
+                                        map.sort_keys();
+                                        Value::Object(map)
+                                    }
                                     _ => json!({}),
                                 };
                                 let name_json = serde_json::to_string(&tc.name).unwrap_or_else(|_| "\"\"".into());
@@ -2163,21 +2280,74 @@ fn order_qwen4_chat_messages<'a>(messages: &'a [ChatMessage]) -> Vec<&'a ChatMes
     out
 }
 
+/// Serialize like the `tojson` filter of Hugging Face chat templates: keys in their
+/// original order, with a space after each comma and colon.
+fn template_json(value: &Value) -> String {
+    struct Spaced;
+    impl serde_json::ser::Formatter for Spaced {
+        fn begin_array_value<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_key<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            w.write_all(b": ")
+        }
+    }
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, Spaced);
+    match serde::Serialize::serialize(value, &mut ser) {
+        Ok(()) => String::from_utf8(out).unwrap_or_else(|_| value.to_string()),
+        Err(_) => value.to_string(),
+    }
+}
+
+/// Spell text the way byte-level BPE vocabularies store it (GPT-2 byte alphabet).
+fn byte_level_text(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            33..=126 | 161..=172 | 174..=255 => char::from(b),
+            0..=32 => char::from_u32(256 + u32::from(b)).unwrap_or_default(),
+            127..=160 => char::from_u32(289 + u32::from(b - 127)).unwrap_or_default(),
+            173 => '\u{143}',
+        })
+        .collect()
+}
+
+fn tool_function_json(t: &ToolSpec) -> Value {
+    let mut function = Map::new();
+    function.insert("name".into(), Value::from(t.name.as_str()));
+    if !t.description.is_empty() {
+        function.insert("description".into(), Value::from(t.description.as_str()));
+    }
+    function.insert("parameters".into(), t.parameters.clone());
+    Value::Object(function)
+}
+
+fn tool_spec_json(t: &ToolSpec) -> Value {
+    json!({"type": "function", "function": tool_function_json(t)})
+}
+
 fn render_mistral_tools_json(tools: &[ToolSpec]) -> String {
-    let arr: Vec<Value> = tools
+    template_json(&tools.iter().map(tool_spec_json).collect())
+}
+
+/// Inkling-2 sorts keys and omits spaces.
+fn render_inkling2_tools(tools: &[ToolSpec]) -> String {
+    let mut specs: Value = tools
         .iter()
         .map(|t| {
             json!({
+                "description": t.description,
+                "name": t.name,
+                "parameters": t.parameters,
                 "type": "function",
-                "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                }
             })
         })
         .collect();
-    Value::Array(arr).to_string()
+    specs.sort_all_objects();
+    specs.to_string()
 }
 
 fn render_mistral_tool_calls_json(calls: &[ToolCall]) -> String {
@@ -2202,15 +2372,7 @@ fn render_qwen_tools(tools: &[ToolSpec]) -> String {
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     );
     for t in tools {
-        let obj = json!({
-            "type": "function",
-            "function": {
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-            }
-        });
-        out.push_str(&obj.to_string());
+        out.push_str(&template_json(&tool_spec_json(t)));
         out.push('\n');
     }
     out.push_str(
@@ -2226,16 +2388,8 @@ fn render_qwen35_tools(tools: &[ToolSpec]) -> String {
         "# Tools\n\nYou have access to the following functions:\n\n<tools>",
     );
     for t in tools {
-        let obj = json!({
-            "type": "function",
-            "function": {
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-            }
-        });
         out.push('\n');
-        out.push_str(&obj.to_string());
+        out.push_str(&template_json(&tool_spec_json(t)));
     }
     out.push_str(
         "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
@@ -2272,7 +2426,7 @@ fn render_qwen35_tool_calls(has_content: bool, calls: &[ToolCall]) -> String {
                 out.push_str(">\n");
                 match v {
                     Value::String(s) => out.push_str(&s),
-                    other => out.push_str(&other.to_string()),
+                    other => out.push_str(&template_json(&other)),
                 }
                 out.push_str("\n</parameter>\n");
             }
@@ -2295,7 +2449,7 @@ fn render_qwen_tool_calls(calls: &[ToolCall]) -> String {
                 out.push_str(">\n");
                 match v {
                     Value::String(s) => out.push_str(&s),
-                    other => out.push_str(&other.to_string()),
+                    other => out.push_str(&template_json(&other)),
                 }
                 out.push_str("\n</parameter>\n");
             }
@@ -2610,6 +2764,8 @@ struct StreamParser {
     think_close: &'static str,
     tool_buf: String,
     tool_string_params: HashMap<String, HashSet<String>>,
+    /// Tools the request declares. `None` accepts any name.
+    declared_tools: Option<HashSet<String>>,
     parse_tags: bool,
     call_seq: u64,
     req_tag: String,
@@ -2658,6 +2814,7 @@ impl StreamParser {
             think_close: if is_muse { "<|eom|>" } else { initial_think_close.unwrap_or("</think>") },
             tool_buf: String::new(),
             tool_string_params: HashMap::new(),
+            declared_tools: None,
             parse_tags,
             call_seq: 0,
             req_tag,
@@ -2666,6 +2823,23 @@ impl StreamParser {
 
     fn set_tools(&mut self, tools: &[ToolSpec]) {
         self.tool_string_params = collect_tool_string_params(tools);
+        self.declared_tools = Some(tools.iter().map(|t| t.name.clone()).collect());
+    }
+
+    /// Whatever format it was written in, a call to an undeclared tool stays text.
+    fn reject_undeclared_calls(&self, out: &mut [OutputChunk]) {
+        let Some(declared) = &self.declared_tools else { return };
+        for chunk in out {
+            if let OutputChunk::ToolCall(tc) = chunk {
+                if !declared.contains(&tc.name) {
+                    let name = Value::from(tc.name.as_str());
+                    *chunk = OutputChunk::Text(format!(
+                        "<tool_call>\n{{\"name\": {name}, \"arguments\": {}}}\n</tool_call>",
+                        tc.arguments_json
+                    ));
+                }
+            }
+        }
     }
 
     fn next_call_id(&mut self) -> String {
@@ -2736,6 +2910,13 @@ impl StreamParser {
 
     /// Returns `true` if a stop sequence matched and generation should halt.
     fn drain(&mut self, eof: bool, out: &mut Vec<OutputChunk>) -> bool {
+        let first_new = out.len();
+        let stopped = self.drain_segments(eof, out);
+        self.reject_undeclared_calls(&mut out[first_new..]);
+        stopped
+    }
+
+    fn drain_segments(&mut self, eof: bool, out: &mut Vec<OutputChunk>) -> bool {
         // 1. Check stop sequences first so we never emit past a stop string.
         if !self.stop_sequences.is_empty() {
             let mut earliest: Option<(usize, &str)> = None;
@@ -3426,12 +3607,7 @@ impl StreamParser {
 fn render_deepseek_v41_tools(tools: &[ToolSpec]) -> String {
     let mut schemas = Vec::with_capacity(tools.len());
     for t in tools {
-        let obj = json!({
-            "name": t.name,
-            "description": t.description,
-            "parameters": t.parameters,
-        });
-        schemas.push(obj.to_string());
+        schemas.push(template_json(&tool_function_json(t)));
     }
     format!(
         "## Tools\n\nYou have access to a set of tools to help answer the user's question. \
@@ -3463,7 +3639,7 @@ fn render_deepseek_v41_tool_calls(calls: &[ToolCall]) -> String {
             for (k, v) in map {
                 let (is_str, val_str) = match v {
                     Value::String(s) => ("true", s),
-                    other => ("false", other.to_string()),
+                    other => ("false", template_json(&other)),
                 };
                 params.push(format!(
                     "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{val_str}</｜DSML｜ parameter>"
@@ -3575,7 +3751,7 @@ fn render_muse_atem(tc: &ToolCall) -> String {
                 Value::String(txt) => s.push_str(&muse_esc(&txt)),
                 Value::Number(n) => s.push_str(&muse_esc(&n.to_string())),
                 Value::Array(_) | Value::Object(_) => {
-                    s.push_str(&muse_esc(&serde_json::to_string(&v).unwrap_or_default()));
+                    s.push_str(&muse_esc(&template_json(&v)));
                 }
             }
             s.push_str("</atem:parameter>\n");
@@ -3593,7 +3769,7 @@ fn render_muse_fn_line(tool: &ToolSpec) -> String {
             "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_owned()
         }
         Value::Object(map) if !map.contains_key("additionalProperties") => {
-            let raw = serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_owned());
+            let raw = template_json(&tool.parameters);
             if let Some(prefix) = raw.strip_suffix('}') {
                 format!("{prefix}, \"additionalProperties\": false}}")
             } else {
@@ -3603,7 +3779,7 @@ fn render_muse_fn_line(tool: &ToolSpec) -> String {
         Value::Null => {
             "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_owned()
         }
-        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+        other => template_json(other),
     };
     format!(
         "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
@@ -3813,6 +3989,7 @@ enum EngineMsg {
     Submit {
         id: String,
         prompt: Vec<u32>,
+        controls: GenerationControls,
         checkpoints: Vec<usize>,
         multimodal: Option<Arc<PromptMultimodal>>,
         max_tokens: usize,
@@ -3850,6 +4027,18 @@ struct InFlightTrack {
     first_token_at: Option<Instant>,
 }
 
+impl InFlightTrack {
+    /// `(elapsed_ms, ttft_ms, tok_s)` for this request as of `now`.
+    fn live_rate(&self, now: Instant) -> (f64, Option<f64>, f64) {
+        let elapsed_ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+        let ttft_ms = self
+            .first_token_at
+            .map(|t| t.duration_since(self.started).as_secs_f64() * 1000.0);
+        let tok_s = ui::compute_tok_s(self.output_tokens, elapsed_ms, ttft_ms);
+        (elapsed_ms, ttft_ms, tok_s)
+    }
+}
+
 #[derive(Clone, Default)]
 struct LiveStats {
     prefix: PrefixCacheStats,
@@ -3861,6 +4050,10 @@ struct LiveStats {
     memory: crate::MemoryStats,
     active_requests: usize,
     total_requests: u64,
+    /// Prompt tokens of every finished request (`recent` only keeps the last 32).
+    prompt_tokens_total: u64,
+    /// Time to first token of the latest request that produced one; kept while idle.
+    last_ttft_ms: Option<f64>,
     in_flight: Vec<InFlightTrack>,
     recent: VecDeque<CompletedReqView>,
 }
@@ -3882,11 +4075,7 @@ impl ServerTelemetry {
             .in_flight
             .iter()
             .map(|r| {
-                let elapsed_ms = now.duration_since(r.started).as_secs_f64() * 1000.0;
-                let ttft_ms = r
-                    .first_token_at
-                    .map(|t| t.duration_since(r.started).as_secs_f64() * 1000.0);
-                let live_tok_s = ui::compute_tok_s(r.output_tokens, elapsed_ms, ttft_ms);
+                let (elapsed_ms, ttft_ms, live_tok_s) = r.live_rate(now);
                 LiveReqView {
                     method: r.method.to_owned(),
                     path: r.path.to_owned(),
@@ -4033,6 +4222,8 @@ struct SharedState {
     disk_dir: Option<PathBuf>,
     /// Live handle to the persistent SSD store (for non-stale `/health` & HUD telemetry).
     kv_store: Option<Arc<crate::kv_store::KvStore>>,
+    /// Sampling used for fields a request leaves out (from `generation_config.json`).
+    sampling_defaults: SamplingParams,
     /// Active single-sequence prefill cancel signal (`(req_id, cancelled)`), allowing immediate
     /// mid-prefill abort when the remote TCP client disconnects.
     active_single_prefill: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
@@ -4064,6 +4255,22 @@ impl SharedState {
             .map_err(|_| "inference engine stopped".to_owned())?
     }
 
+    /// Token selection for a request: its sampling fields and declared tool names.
+    fn generation_controls(
+        &self,
+        body: &Value,
+        tools: &[ToolSpec],
+        opts: &RenderOptions,
+        starts_in_reasoning: bool,
+    ) -> Result<GenerationControls, String> {
+        let restrict = !tools.is_empty() && opts.tool_choice != ToolChoice::None;
+        Ok(GenerationControls {
+            sampling: SamplingParams::from_request(body, &self.sampling_defaults)?,
+            tool_names: if restrict { self.tokenizer.tool_name_grammar(tools) } else { None },
+            starts_in_reasoning,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit(
         &self,
@@ -4076,12 +4283,14 @@ impl SharedState {
         checkpoints: Vec<usize>,
         multimodal: Option<Arc<PromptMultimodal>>,
         max_tokens: usize,
+        controls: GenerationControls,
     ) -> Result<(CacheLookup, mpsc::Receiver<TokenEvent>), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
         self.queue.push(EngineMsg::Submit {
             id: id.clone(),
             prompt,
+            controls,
             checkpoints,
             multimodal,
             max_tokens,
@@ -4135,6 +4344,15 @@ impl SharedState {
     fn finish_request(&self, id: &str, disk_tokens: usize, r: RequestLog<'_>) {
         let tok_s = ui::compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
         if let Ok(mut st) = self.stats.lock() {
+            // A short request can finish here before the engine thread stamps `first_token_at`.
+            let unstamped = st
+                .in_flight
+                .iter()
+                .any(|f| f.id == id && f.first_token_at.is_none());
+            if unstamped && r.ttft_ms.is_some() {
+                st.last_ttft_ms = r.ttft_ms;
+            }
+            st.prompt_tokens_total = st.prompt_tokens_total.saturating_add(r.prompt_tokens as u64);
             st.in_flight.retain(|f| f.id != id);
             if st.recent.len() >= 32 {
                 st.recent.pop_front();
@@ -4208,6 +4426,7 @@ impl Server {
             usize,
             Option<PathBuf>,
             Option<Arc<crate::kv_store::KvStore>>,
+            SamplingParams,
         );
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<InitBundle, String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
@@ -4459,6 +4678,7 @@ impl Server {
                             cfg_for_thread.expert_cache_bytes,
                             resolved_disk_dir,
                             opened_kv_store,
+                            model.sampling_defaults(),
                         )));
                         s
                     }
@@ -4560,6 +4780,7 @@ impl Server {
                             EngineMsg::Submit {
                                 id,
                                 prompt,
+                                controls,
                                 checkpoints,
                                 multimodal,
                                 max_tokens,
@@ -4570,7 +4791,7 @@ impl Server {
                                 tx,
                             } => {
                                 let prompt_tokens = prompt.len();
-                                match sched.submit_multimodal(&id, prompt, max_tokens, &checkpoints, multimodal) {
+                                match sched.submit_with_controls(&id, prompt, max_tokens, &checkpoints, multimodal, controls) {
                                     Ok(lookup) => {
                                         if sched.is_deferred(&id) {
                                             clients.insert(id.clone(), tx);
@@ -4720,13 +4941,20 @@ impl Server {
                             if !tok_bumps.is_empty() || !finished_ids.is_empty() {
                                 if let Ok(mut st) = stats_thread.lock() {
                                     let now = Instant::now();
+                                    let mut new_ttft_ms = None;
                                     for (id, n) in &tok_bumps {
                                         if let Some(f) = st.in_flight.iter_mut().find(|r| &r.id == id) {
                                             if f.first_token_at.is_none() {
                                                 f.first_token_at = Some(now);
+                                                new_ttft_ms = Some(
+                                                    now.duration_since(f.started).as_secs_f64() * 1000.0,
+                                                );
                                             }
                                             f.output_tokens += *n;
                                         }
+                                    }
+                                    if new_ttft_ms.is_some() {
+                                        st.last_ttft_ms = new_ttft_ms;
                                     }
                                     if !finished_ids.is_empty() {
                                         st.in_flight.retain(|r| !finished_ids.iter().any(|fid| fid == &r.id));
@@ -4772,6 +5000,7 @@ impl Server {
             resolved_expert_budget,
             disk_dir,
             kv_store,
+            sampling_defaults,
         ) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
@@ -4801,6 +5030,7 @@ impl Server {
             lora_meta,
             disk_dir,
             kv_store,
+            sampling_defaults,
             active_single_prefill: shared_prefill_cancel,
             bound_loopback: addr.ip().is_loopback(),
         });
@@ -5317,6 +5547,7 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
         &state.config.default_thinking,
         state.vision_config.is_some(),
     );
+    card["supports_dynamic_tools"] = json!(state.tokenizer.supports_dynamic_tools());
     state.harness.decorate_model_card(&mut card);
     card
 }
@@ -5476,6 +5707,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
         ("GET", "/health") | ("GET", "/") => {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
             let disk = state.kv_store.as_ref().map(|k| k.stats()).or(st.prefix.disk);
+            let now = Instant::now();
+            let live_tok_s = st
+                .in_flight
+                .iter()
+                .fold(0.0, |sum, r| sum + r.live_rate(now).2);
             let template = match state.tokenizer.kind {
                 TemplateKind::Qwen4 => "qwen4",
                 TemplateKind::Qwen35 => "qwen35",
@@ -5498,6 +5734,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     "token_budget": state.config.token_budget,
                     "active_requests": st.active_requests,
                     "total_requests": st.total_requests,
+                    "throughput": {
+                        "output_tokens_total": state.total_tokens_generated.load(Ordering::Relaxed),
+                        "prompt_tokens_total": st.prompt_tokens_total,
+                        "live_tok_s": live_tok_s,
+                        "last_ttft_ms": st.last_ttft_ms,
+                    },
                     "lora": match state.lora_meta {
                         Some((rank, dense_modules, moe_modules)) => json!({
                             "enabled": true,
@@ -6691,6 +6933,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         parallel_tool_calls: val.get("parallel_tool_calls").and_then(Value::as_bool),
         preserve_thinking: parse_preserve_thinking(&val),
     };
+    let callable = state.tokenizer.announce_tools(&val, &mut messages, &tools, &opts.tool_choice);
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
         .tokenizer
         .render_chat_multimodal(
@@ -6735,6 +6978,13 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
 
     let seq_num = state.next_id();
     let req_id = format!("chatcmpl-{seq_num}");
+    let controls = match state.generation_controls(&val, &callable, &opts, initial_think_close.is_some()) {
+        Ok(c) => c,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
@@ -6747,6 +6997,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         checkpoints,
         multimodal,
         max_tokens,
+        controls,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -6764,7 +7015,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     let mut guard = ActiveRequestGuard::new(state, req_id.clone());
     let cached_tokens = cache_lookup.cached_tokens;
     let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
-    parser.set_tools(&tools);
+    parser.set_tools(&callable);
     let created = unix_now();
 
     if do_stream {
@@ -7385,6 +7636,13 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
 
     let seq_num = state.next_id();
     let resp_id = format!("resp_{seq_num:012}");
+    let controls = match state.generation_controls(&val, &tools, &opts, initial_think_close.is_some()) {
+        Ok(c) => c,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
@@ -7397,6 +7655,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         checkpoints,
         multimodal,
         max_tokens,
+        controls,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -8070,6 +8329,13 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
 
     let seq_num = state.next_id();
     let req_id = format!("cmpl-{seq_num}");
+    let controls = match state.generation_controls(&val, &[], &RenderOptions::default(), false) {
+        Ok(c) => c,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
@@ -8082,6 +8348,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         Vec::new(),
         None,
         max_tokens,
+        controls,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -8725,6 +8992,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
 
     let seq_num = state.next_id();
     let req_id = format!("msg_{seq_num:012}");
+    let controls = match state.generation_controls(&val, &tools, &opts, initial_think_close.is_some()) {
+        Ok(c) => c,
+        Err(e) => {
+            anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let input_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
@@ -8737,6 +9011,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         checkpoints,
         multimodal,
         max_tokens,
+        controls,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -9980,6 +10255,161 @@ mod tests {
     }
 
     #[test]
+    fn tool_definitions_match_each_chat_template() {
+        // Parsed from request text, so this also covers key order surviving the parser.
+        let body: Value = serde_json::from_str(
+            r#"{"tools":[{"type":"function","function":{"name":"ReadFile","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}}]}"#,
+        )
+        .unwrap();
+        let tools = parse_openai_tools(body.get("tools"));
+        let line = r#"{"type": "function", "function": {"name": "ReadFile", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}}}"#;
+        assert!(render_qwen_tools(&tools).contains(&format!("<tools>\n{line}\n</tools>")));
+        assert!(render_qwen35_tools(&tools).contains(&format!("<tools>\n{line}\n</tools>")));
+        assert_eq!(render_mistral_tools_json(&tools), format!("[{line}]"));
+
+        // Inkling-2 sorts keys and omits spaces.
+        let ink = load_chat_tokenizer(
+            "inkling2_loop",
+            &[
+                "<|message_system|>", "<|message_user|>", "<|message_model|>", "<|end_message|>",
+                "<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>",
+            ],
+            vec![],
+        );
+        let msgs = [ChatMessage { role: "user".into(), content: "hi".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None }];
+        let (ids, _, _) = ink.render_chat(&msgs, &tools, "high", &RenderOptions::default()).unwrap();
+        let text = ink.decode_ids_mode(&ids, false).unwrap();
+        let sorted = r#"[{"description":"Read a file","name":"ReadFile","parameters":{"properties":{"limit":{"type":"integer"},"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}]"#;
+        assert!(text.contains(sorted), "{text}");
+    }
+
+    #[test]
+    fn tool_name_grammar_covers_templates_with_a_call_token() {
+        let tool = |name: &str| ToolSpec { name: name.into(), description: String::new(), parameters: json!({}) };
+        let tools = [tool("ReadFile"), tool("mcp__a-b.c")];
+        let qwen = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"];
+        for model in ["qwen4_moe_text", "qwen3_5_text", "other"] {
+            let ct = load_chat_tokenizer(model, &qwen, vec![1]);
+            assert!(ct.tool_name_grammar(&tools).is_some(), "{model}");
+            for text in ["\n", " ", "a", "~", "{"] {
+                let id = ct.token_for_text(text).unwrap();
+                assert_eq!(ct.tokenizer.decode(&[id], false).unwrap(), text);
+            }
+        }
+        let mistral = ["<s>", "</s>", "[INST]", "[/INST]", "[TOOL_CALLS]", "[ARGS]"];
+        assert!(load_chat_tokenizer("mistral", &mistral, vec![1]).tool_name_grammar(&tools).is_some());
+        // No single call token: these rely on the parser check alone.
+        let muse = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+        assert!(load_chat_tokenizer("muse_glimmer", &muse, vec![]).tool_name_grammar(&tools).is_none());
+    }
+
+    #[test]
+    fn tools_added_mid_chat_keep_the_earlier_prompt_and_become_callable() {
+        let im = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"];
+        let mistral = [
+            "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[ARGS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
+        ];
+        let inkling = [
+            "<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>", "<|end_message|>",
+            "<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>",
+        ];
+        let muse = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+        let deepseek = [
+            "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>", "<｜Assistant｜>",
+            "<think>", "</think>",
+        ];
+        let tool = |name: &str, param: &str| {
+            json!({"type": "function", "function": {"name": name, "description": "d", "parameters":
+                {"type": "object", "properties": {param: {"type": "string"}}}}})
+        };
+        let mut body = json!({
+            "tools": [tool("ToolSearchTool", "query")],
+            "messages": [
+                {"role": "system", "content": "rules"},
+                {"role": "user", "content": "make it"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ToolSearchTool", "arguments": "{\"query\":\"a\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "loaded"}
+            ]
+        });
+        let before = body.clone();
+        body["messages"].as_array_mut().unwrap().push(json!({"role": "system", "tools": [tool("ArtifactTool", "kind")]}));
+        let tools = parse_openai_tools(body.get("tools"));
+        let opts = RenderOptions::default();
+
+        for (model, specials, kind) in [
+            ("qwen4_moe_text", &im[..], TemplateKind::Qwen4),
+            ("qwen3_5_text", &im[..], TemplateKind::Qwen35),
+            ("other", &im[..], TemplateKind::ChatMl),
+            ("mistral", &mistral[..], TemplateKind::Mistral),
+            ("inkling2_loop", &inkling[..], TemplateKind::Inkling2),
+            ("muse_glimmer", &muse[..], TemplateKind::MuseGlimmer),
+            ("deepseek_v41", &deepseek[..], TemplateKind::DeepSeekV41),
+        ] {
+            let ct = load_chat_tokenizer(model, specials, vec![1]);
+            assert!(ct.kind == kind, "{model}");
+            assert!(ct.supports_dynamic_tools(), "{model}");
+
+            let mut msgs = parse_openai_messages(&before).unwrap();
+            assert_eq!(ct.announce_tools(&before, &mut msgs, &tools, &ToolChoice::Auto), tools, "{model}");
+            let (old, _, bounds) = ct.render_chat(&msgs, &tools, "high", &opts).unwrap();
+
+            let mut msgs = parse_openai_messages(&body).unwrap();
+            let callable = ct.announce_tools(&body, &mut msgs, &tools, &ToolChoice::Auto);
+            let names: Vec<&str> = callable.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["ToolSearchTool", "ArtifactTool"], "{model}");
+            let (new, _, _) = ct.render_chat(&msgs, &tools, "high", &opts).unwrap();
+
+            // Everything up to the end of the last old message is unchanged.
+            let end = *bounds.last().unwrap();
+            assert_eq!(new[..end], old[..end], "{model}");
+            let added = ct.decode_ids_mode(&new[end..], false).unwrap();
+            assert!(added.contains("\"ArtifactTool\"") && added.contains("\"kind\""), "{model}: {added}");
+            assert!(!added.contains("ToolSearchTool"), "{model}: {added}");
+
+            // `tool_choice: "none"` hides them, like the tools at the top.
+            let mut msgs = parse_openai_messages(&body).unwrap();
+            ct.announce_tools(&body, &mut msgs, &tools, &ToolChoice::None);
+            assert!(msgs.last().unwrap().content.is_empty(), "{model}");
+        }
+
+        // Without tools at the top, the message also has to explain how to call one.
+        let ct = load_chat_tokenizer("qwen4_moe_text", &im, vec![1]);
+        let mut msgs = parse_openai_messages(&body).unwrap();
+        ct.announce_tools(&body, &mut msgs, &[], &ToolChoice::Auto);
+        assert!(msgs.last().unwrap().content.contains("<tool_call>"));
+        assert!(!load_chat_tokenizer("mistral", &["<s>", "</s>", "[INST]", "[/INST]"], vec![1]).supports_dynamic_tools());
+    }
+
+    #[test]
+    fn stream_parser_never_emits_undeclared_tools_in_any_format() {
+        let tools = [ToolSpec { name: "ReadFile".into(), description: String::new(), parameters: json!({}) }];
+        for (wrap, sentinel) in [
+            ("<tool_call>\n<function=NAME>\n</function>\n</tool_call>", None),
+            ("<tool_call>\n{\"name\": \"NAME\", \"arguments\": {}}\n</tool_call>", None),
+            ("[TOOL_CALLS]NAME[ARGS]{}", None),
+            ("[TOOL_CALLS][{\"name\": \"NAME\", \"arguments\": {}}]", None),
+            ("<|content_invoke_tool_json|>{\"name\":\"NAME\",\"args\":{}}<|end_message|>", None),
+            ("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"NAME\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", None),
+            (" to=NAME<|message|><atem:function_calls>\n<atem:invoke name=\"NAME\">\n</atem:invoke>\n</atem:function_calls>", Some(MUSE_HEADER_SENTINEL)),
+        ] {
+            for (name, expected) in [("ReadFile", 1), ("Read", 0)] {
+                let mut p = StreamParser::new("u".into(), Vec::new(), sentinel, true);
+                p.set_tools(&tools);
+                let mut out = Vec::new();
+                p.pending_text.push_str(&wrap.replace("NAME", name));
+                p.drain(true, &mut out);
+                let (mut think, mut text, mut calls) = (String::new(), String::new(), Vec::new());
+                collect_chunks(&out, &mut think, &mut text, &mut calls);
+                assert_eq!(calls.len(), expected, "{name} in {wrap}");
+                assert_eq!(text.contains("\"Read\""), expected == 0, "{name} in {wrap}: {text}");
+            }
+        }
+    }
+
+    #[test]
     fn inkling2_tool_call_serializes_name_before_args_and_handles_tool_error_tags() {
         let ct = load_chat_tokenizer(
             "inkling2_loop",
@@ -10367,7 +10797,13 @@ mod tests {
         // StreamParser 2: Thinking + commentary + parallel ATEM tool calls (multiline, preserved
         // spaces on string-schema param, typed JSON scalars/arrays) streamed 1 char at a time.
         let mut p2 = StreamParser::new("mg2".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
-        p2.set_tools(&tools);
+        let mut both_tools = tools.clone();
+        both_tools.push(ToolSpec {
+            name: "search".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {}}),
+        });
+        p2.set_tools(&both_tools);
         let mut out2 = Vec::new();
         let stream2 = concat!(
             " to=self<|message|>Thinking step.<|eom|>",
@@ -10401,6 +10837,17 @@ mod tests {
         let a1: Value = serde_json::from_str(&calls2[1].arguments_json).unwrap();
         assert_eq!(a1["tags"], json!(["a", "b"]));
         assert_eq!(a1["exact"], true);
+
+        // The same output with `search` undeclared: only the declared call goes through.
+        let mut p2u = StreamParser::new("mg2u".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
+        p2u.set_tools(&tools);
+        let mut out2u = Vec::new();
+        p2u.pending_text.push_str(stream2);
+        assert!(!p2u.drain(true, &mut out2u));
+        let (mut think2u, mut text2u, mut calls2u) = (String::new(), String::new(), Vec::new());
+        collect_chunks(&out2u, &mut think2u, &mut text2u, &mut calls2u);
+        assert_eq!(calls2u.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["lookup"]);
+        assert!(text2u.contains("\"search\""), "a rejected call stays visible as text: {text2u}");
 
         // Reasoning-only assistant history turn (e.g. truncated while thinking) terminates
         // with `<|eot|>` before a user turn (NOT `<|eom|>`), and `<|eom|>` before another assistant turn.

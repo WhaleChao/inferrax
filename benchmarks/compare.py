@@ -118,6 +118,7 @@ def run_inferrax_serve_bench(
                     "model": "bench",
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens,
+                    "temperature": 0,
                     "stream": True,
                     "stream_options": {"include_usage": True},
                 }

@@ -1484,7 +1484,11 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 size_t width_bytes = layers[i].jobs[0].layout.cols * sizeof(float);
                 tail->completed = true;
                 bool head_ok = false;
-                if (tail_has_head) {
+                if (tail_has_head && tail->top_k) {
+                    // A nonfinite sorts first. Rust rejects it per row, not per batch.
+                    memcpy(tail->candidates, storage + tail_winners, tail_head_count * tail->top_k * sizeof(Candidate));
+                    tail->head_completed = head_ok = true;
+                } else if (tail_has_head) {
                     typedef struct { uint32_t score, id; } Winner;
                     const Winner *winners = (const Winner *)(storage + tail_winners);
                     uint32_t vocab = (uint32_t)tail->lm_head->rows;
@@ -1634,6 +1638,7 @@ bool emlx_tree_accept(void *handle,
             if (@available(macOS 26.0, *)) {
                 EmlxMtl4State *m4 = (EmlxMtl4State *)linear->mtl4;
                 mtl4_drain_repair(m4);
+                mtl4_arm(m4, Mtl4RepairSlot);
                 [m4->repair_alloc reset];
                 [m4->repair_cb beginCommandBufferWithAllocator:m4->repair_alloc];
                 id<MTL4ComputeCommandEncoder> enc4 = [m4->repair_cb computeCommandEncoder];
@@ -1646,6 +1651,7 @@ bool emlx_tree_accept(void *handle,
                 [enc4 barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
                                  beforeStages:MTLStageDispatch
                             visibilityOptions:MTL4VisibilityOptionDevice];
+                mtl4_mark(m4, enc4, Mtl4RepairSlot, false);
                 __block size_t ru_cur = 0;
                 uint64_t (^push_u)(const void *, size_t) = ^uint64_t(const void *src, size_t len) {
                     size_t al = (len + 15u) & ~(size_t)15u;
@@ -1805,11 +1811,11 @@ bool emlx_tree_accept(void *handle,
                              threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
                     }
                 }
+                mtl4_mark(m4, enc4, Mtl4RepairSlot, true);
                 [enc4 endEncoding];
                 [m4->repair_cb endCommandBuffer];
                 mtl4_flush_residency(m4);
-                id<MTL4CommandBuffer> arr[1] = { m4->repair_cb };
-                [m4->q4 commit:arr count:1];
+                mtl4_submit(m4, m4->repair_cb, Mtl4RepairSlot, nil);
                 m4->repair_ev_val = ++m4->ev_val;
                 [m4->q4 signalEvent:m4->ev value:m4->repair_ev_val];
                 return true;

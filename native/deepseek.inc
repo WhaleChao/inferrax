@@ -1374,7 +1374,7 @@ bool emlx_ds_v41_read_prefetch(
     if (@available(macOS 26.0, *)) {
         if (linear->mtl4 && st->overlap_mtl4_ev > 0ull) {
             EmlxMtl4State *m4 = (EmlxMtl4State *)linear->mtl4;
-            ready = (m4->ev.signaledValue >= st->overlap_mtl4_ev);
+            ready = m4->ev.signaledValue >= st->overlap_mtl4_ev && mtl4_finished(m4, 1);
         }
     }
 #endif
@@ -2353,8 +2353,10 @@ bool emlx_ds_v41_forward(
             if (run_head && end_layer == m->n_layers) {
                 if (emit_greedy && out_greedy_ids) {
                     memcpy(out_greedy_ids, st->s_out_ids.contents, (size_t)count * sizeof(uint32_t));
-                } else if (!emit_greedy && out_logits) {
-                    memcpy(out_logits, st->s_logits.contents, (size_t)m->vocab * sizeof(float));
+                }
+                if (out_logits) {
+                    // Every row when verifying a sampled draft, otherwise only the last.
+                    memcpy(out_logits, st->s_logits.contents, (size_t)(emit_greedy ? count : 1u) * m->vocab * sizeof(float));
                 }
             }
         }
@@ -3292,7 +3294,7 @@ bool emlx_ds_v41_prefill_wait_attn(void *handle, void *pf_ptr, char *error, size
                     report(error, capacity, @"Prefill Metal 4 attn wait timed out");
                     return false;
                 }
-                return true;
+                return mtl4_check(m4, target, error, capacity);
             }
         }
 #endif
@@ -3328,7 +3330,7 @@ bool emlx_ds_v41_prefill_wait_slot(void *handle, void *pf_ptr, uint32_t slot, ch
                     report(error, capacity, @"Prefill Metal 4 slot wait timed out");
                     return false;
                 }
-                return true;
+                return mtl4_check(m4, target, error, capacity);
             }
         }
 #endif

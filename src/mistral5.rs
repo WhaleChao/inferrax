@@ -5,6 +5,7 @@ use crate::checkpoint::Checkpoint;
 use crate::experts::MAX_RESIDENT_EXPERTS;
 use crate::linear::{NativeProjection, Packed, prefill::PrefillMoeTile};
 use crate::metal_error;
+use crate::sampling::{TokenSelector, Window};
 use safetensors::Dtype;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -397,21 +398,24 @@ impl Mistral5 {
         results
     }
 
-    pub(crate) fn verify_greedy_mtp(
+    pub(crate) fn verify_mtp(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start_pos: usize,
+        vocab: usize,
+        selector: Option<&mut TokenSelector>,
     ) -> Result<(Vec<u32>, usize), String> {
         match &mut self.engine {
-            Engine::Gpu(gpu) => gpu.verify_greedy_mtp(c, &self.cfg, tokens, start_pos),
+            Engine::Gpu(gpu) => gpu.verify_mtp(c, &self.cfg, tokens, start_pos, vocab, selector),
             Engine::Cpu(_) => Err("Mistral 5 verification requires GPU-resident execution".into()),
         }
     }
 
-    pub(crate) fn verify_greedy_mtp_batch(
+    pub(crate) fn verify_mtp_batch(
         c: &Checkpoint,
-        rows: &mut [(&mut Self, &[u32], usize)],
+        rows: &mut [(&mut Self, &[u32], usize, Option<&mut TokenSelector>)],
+        vocab: usize,
     ) -> Vec<Result<(Vec<u32>, usize), String>> {
         let mut results = Vec::with_capacity(rows.len());
         let mut rem = rows;
@@ -419,7 +423,7 @@ impl Mistral5 {
             // Pack up to 8 GPU sequences with total tokens <= M5_BATCH_TOKENS (16).
             let mut take = 0usize;
             let mut tok_sum = 0usize;
-            for (m, toks, _) in rem.iter() {
+            for (m, toks, _, _) in rem.iter() {
                 let Engine::Gpu(gpu) = &m.engine else { break };
                 if toks.len() < 2 || toks.len() > gpu.max_tile {
                     break;
@@ -432,8 +436,8 @@ impl Mistral5 {
             }
             if take <= 1 {
                 let (head, tail) = rem.split_at_mut(1);
-                let (m, toks, start_pos) = &mut head[0];
-                results.push(m.verify_greedy_mtp(c, toks, *start_pos));
+                let (m, toks, start_pos, selector) = &mut head[0];
+                results.push(m.verify_mtp(c, toks, *start_pos, vocab, selector.as_deref_mut()));
                 rem = tail;
                 continue;
             }
@@ -443,23 +447,28 @@ impl Mistral5 {
             let hidden = cfg.hidden;
             let mut gpu_rows: Vec<(&mut GpuMistral5, &[u32], usize)> =
                 Vec::with_capacity(batch.len());
-            for (m, toks, start_pos) in batch.iter_mut() {
+            let mut selectors: Vec<Option<&mut TokenSelector>> = Vec::with_capacity(batch.len());
+            for (m, toks, start_pos, selector) in batch.iter_mut() {
                 let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
                 gpu_rows.push((gpu, *toks, *start_pos));
+                selectors.push(selector.as_deref_mut().filter(|s| s.needs_logits()));
             }
-            match GpuMistral5::forward_batch_ext(c, &cfg, &mut gpu_rows, true, true, true) {
-                Ok((final_buf, greedy_ids, true)) => {
+            let do_greedy = selectors.iter().any(Option::is_none);
+            match GpuMistral5::forward_batch_ext(c, &cfg, &mut gpu_rows, true, do_greedy, true) {
+                Ok((final_buf, greedy_ids, greedy_ok)) if greedy_ok || !do_greedy => {
                     let mut tok_off = 0usize;
-                    for (gpu, toks, _) in gpu_rows {
+                    for ((gpu, toks, _), selector) in gpu_rows.into_iter().zip(selectors) {
                         let count = toks.len();
-                        let seq_greedy = &greedy_ids[tok_off..tok_off + count];
-                        let accepted = seq_greedy
-                            .iter()
-                            .zip(&toks[1..])
-                            .take_while(|(a, b)| a == b)
-                            .count();
-                        let keep = accepted + 1;
-                        let ids = seq_greedy[..keep].to_vec();
+                        let hiddens = &final_buf[tok_off * hidden..(tok_off + count) * hidden];
+                        let ids = match verified_window(c, vocab, hiddens, hidden, &greedy_ids[tok_off..tok_off + count], toks, selector) {
+                            Ok(ids) => ids,
+                            Err(e) => {
+                                tok_off += count;
+                                results.push(Err(e));
+                                continue;
+                            }
+                        };
+                        let keep = ids.len();
                         if keep < count {
                             gpu.pending_gdp_restore = Some(keep);
                         }
@@ -485,13 +494,13 @@ impl Mistral5 {
                 _ => {
                     // Bad speculative suffix in one or more sequences: restore each sequence's
                     // pre-window GDP snapshot 0 and retry individually so healthy peers are unaffected.
-                    for (gpu, toks, start_pos) in gpu_rows {
+                    for ((gpu, toks, start_pos), selector) in gpu_rows.into_iter().zip(selectors) {
                         let all_snapped = gpu.layers.iter()
                             .filter(|l| l.attn_kind == 0)
                             .all(|l| !l.snap_buf.is_null() && !l.state_buf.is_null());
                         if all_snapped {
                             gpu.pending_gdp_restore = Some(0);
-                            results.push(gpu.verify_greedy_mtp(c, &cfg, toks, start_pos));
+                            results.push(gpu.verify_mtp(c, &cfg, toks, start_pos, vocab, selector));
                         } else {
                             results.push(Err("Mistral 5 batched verification failed before GDP snapshot".into()));
                         }
@@ -3782,23 +3791,30 @@ impl GpuMistral5 {
         Ok(drafts)
     }
 
-    fn verify_greedy_mtp(
+    fn verify_mtp(
         &mut self,
         c: &Checkpoint,
         cfg: &Config,
         tokens: &[u32],
         start_pos: usize,
+        vocab: usize,
+        selector: Option<&mut TokenSelector>,
     ) -> Result<(Vec<u32>, usize), String> {
         let count = tokens.len();
         if count < 2 || count > self.max_tile {
             return Err("invalid Mistral 5 verification window".into());
         }
         let hidden = cfg.hidden;
+        // A sampled window projects its hidden rows afterwards, like ordinary decode.
+        let selector = selector.filter(|s| s.needs_logits());
+        let do_greedy = selector.is_none();
         let res = self.forward_tile_ext(
-            c, cfg, tokens, start_pos, true, true, false, true,
+            c, cfg, tokens, start_pos, true, do_greedy, false, true,
         );
-        let (greedy_ids, greedy_ok) = match res {
-            Ok((ids, true)) => (ids, true),
+        let ids = match res {
+            Ok((greedy, ok)) if ok || !do_greedy => {
+                verified_window(c, vocab, &self.final_buf[..count * hidden], hidden, &greedy[..count], tokens, selector)?
+            }
             _ => {
                 // Bad speculative suffix (e.g. non-finite activation from a wild draft):
                 // defer pre-window GDP snapshot 0 restore into the retry of tokens[..1].
@@ -3807,21 +3823,14 @@ impl GpuMistral5 {
                     .all(|l| !l.snap_buf.is_null() && !l.state_buf.is_null());
                 if all_snapped {
                     self.pending_gdp_restore = Some(0);
-                    let (_, tok) = self.forward_tile(c, cfg, &tokens[..1], start_pos, true, true)?;
-                    let id = tok.ok_or("missing fallback greedy token")?;
-                    return Ok((vec![id], 1));
+                    let (last, tok) = self.forward_tile(c, cfg, &tokens[..1], start_pos, true, do_greedy)?;
+                    let greedy: Vec<u32> = tok.into_iter().collect();
+                    return verified_window(c, vocab, &last, hidden, &greedy, &tokens[..1], selector).map(|ids| (ids, 1));
                 }
                 return Err("Mistral 5 verification failed before GDP snapshot".into());
             }
         };
-        let _ = greedy_ok;
-        let accepted = greedy_ids[..count]
-            .iter()
-            .zip(&tokens[1..])
-            .take_while(|(a, b)| a == b)
-            .count();
-        let keep = accepted + 1;
-        let ids = greedy_ids[..keep].to_vec();
+        let keep = ids.len();
         if keep < count {
             // Defer GDP snapshot restore to the start of the next forward CB (zero extra GPU wait!).
             self.pending_gdp_restore = Some(keep);
@@ -3841,6 +3850,28 @@ impl GpuMistral5 {
         }
         Ok((ids, 0))
     }
+}
+
+/// Kept drafts plus one token, chosen by argmax or, with a selector, by a draw
+/// from the scores of each final hidden row.
+fn verified_window(
+    c: &Checkpoint,
+    vocab: usize,
+    hiddens: &[f32],
+    hidden: usize,
+    greedy: &[u32],
+    tokens: &[u32],
+    selector: Option<&mut TokenSelector>,
+) -> Result<Vec<u32>, String> {
+    let Some(s) = selector else {
+        return Window { greedy, logits: &[], stride: vocab, vocab }.linear(0, tokens, None);
+    };
+    let inputs: Vec<&[f32]> = hiddens.chunks_exact(hidden).collect();
+    let rows = c.sample_head("language_model.lm_head", vocab, &inputs, s.gpu_k())?;
+    if rows.len() != tokens.len() {
+        return Err("incomplete Mistral 5 sampled verification".into());
+    }
+    s.pick_window(&rows, tokens)
 }
 
 fn vector_cached<'a>(c: &'a Checkpoint, name: &str, len: usize) -> Result<Cow<'a, [f32]>, String> {

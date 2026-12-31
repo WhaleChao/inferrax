@@ -469,8 +469,13 @@ unsafe extern "C" {
         capacity: usize,
     ) -> bool;
     fn emlx_linear_waits(handle: *mut c_void) -> u64;
-    fn emlx_linear_greedy(handle: *mut c_void, job: *const NativeProjection, inputs: *const *const f32,
-        count: usize, tokens: *mut u32, submitted: *mut bool, error: *mut c_char, capacity: usize) -> bool;
+    fn emlx_linear_last_repair(handle: *mut c_void) -> u64;
+    fn emlx_linear_repair_lost(handle: *mut c_void, repair: u64, drain: bool) -> bool;
+    #[cfg(test)]
+    fn emlx_linear_inject_fault(handle: *mut c_void, slot: i32, partial: bool) -> bool;
+    fn emlx_linear_head(handle: *mut c_void, job: *const NativeProjection, inputs: *const *const f32,
+        count: usize, tokens: *mut u32, candidates: *mut crate::sampling::Candidate, k: u32,
+        submitted: *mut bool, error: *mut c_char, capacity: usize) -> bool;
     fn emlx_linear_apply_batch(
         handle: *mut c_void,
         jobs: *const NativeProjection,
@@ -907,31 +912,72 @@ impl Linear {
         unsafe { emlx_linear_waits(self.handle.as_ptr()) }
     }
 
+    /// Id of the latest background state repair, 0 if there was none.
+    pub(crate) fn last_repair(&self) -> u64 {
+        // SAFETY: the retained handle remains valid for the lifetime of self.
+        unsafe { emlx_linear_last_repair(self.handle.as_ptr()) }
+    }
+
+    /// Whether that repair never completed. `drain` first waits for one in flight.
+    pub(crate) fn repair_lost(&self, repair: u64, drain: bool) -> bool {
+        // SAFETY: the retained handle remains valid for the lifetime of self.
+        repair != 0 && unsafe { emlx_linear_repair_lost(self.handle.as_ptr(), repair, drain) }
+    }
+
+    /// Lose the next submission of a Metal 4 slot (2 is the background repair), or
+    /// only its finish mark. False without a Metal 4 queue.
+    #[cfg(test)]
+    pub(crate) fn inject_fault(&self, slot: i32, partial: bool) -> bool {
+        // SAFETY: the retained handle remains valid for the lifetime of self.
+        unsafe { emlx_linear_inject_fault(self.handle.as_ptr(), slot, partial) }
+    }
+
     /// Actual submitted dispatches sharing a matrix across two or more inputs.
     pub(crate) fn batched_dispatches(&self) -> u64 {
         // SAFETY: the retained handle remains valid for the lifetime of self.
         unsafe { emlx_linear_batched_dispatches(self.handle.as_ptr()) }
     }
 
-    pub(crate) fn greedy(&self, m: &crate::checkpoint::Matrix<'_>, xs: &[&[f32]]) -> Result<Vec<u32>, String> {
+    /// Standalone packed head for a prefill or a span whose mixer could not fuse.
+    fn packed_head(&self, m: &crate::checkpoint::Matrix<'_>, xs: &[&[f32]], k: usize,
+                   ids: &mut [u32], candidates: &mut [crate::sampling::Candidate]) -> Result<bool, String> {
         if !(1..=4_194_304).contains(&m.rows) || !(1..=attention::MAX_ROUTED_ROWS).contains(&xs.len()) ||
             xs.len() > 4_194_304 / m.rows ||
+            k > crate::sampling::MAX_TOP_K.min(m.rows) ||
+            (k == 0 && ids.len() != xs.len()) || candidates.len() != xs.len() * k ||
             xs.iter().any(|x| x.len() != m.width || !all_finite(x)) {
-            return Err("invalid greedy head dimensions or input".into());
+            return Err("invalid vocabulary head dimensions or input".into());
         }
-        if m.packed.is_some() {
-            let job = NativeProjection::matrix(m)?;
-            let inputs: Vec<_> = xs.iter().map(|x| x.as_ptr()).collect();
-            let mut ids = vec![0; xs.len()];
-            let mut submitted = false;
-            let mut error = [0_u8; 4096];
-            // SAFETY: all inputs have the checked matrix width and remain borrowed
-            // through the wait. The bridge writes exactly one ID per input on success.
-            let ok = unsafe { emlx_linear_greedy(self.handle.as_ptr(), &job, inputs.as_ptr(), xs.len(),
-                ids.as_mut_ptr(), &mut submitted, error.as_mut_ptr().cast(), error.len()) };
-            if !ok { return Err(metal_error(&error)); }
-            if submitted { return Ok(ids); }
+        if m.packed.is_none() { return Ok(false); }
+        let job = NativeProjection::matrix(m)?;
+        let inputs: Vec<_> = xs.iter().map(|x| x.as_ptr()).collect();
+        let mut submitted = false;
+        let mut error = [0_u8; 4096];
+        // SAFETY: inputs remain borrowed through the wait. The checked output
+        // has room for one ID (k == 0) or exactly k pairs per input.
+        let ok = unsafe { emlx_linear_head(self.handle.as_ptr(), &job, inputs.as_ptr(), xs.len(),
+            ids.as_mut_ptr(), candidates.as_mut_ptr(), k as u32, &mut submitted, error.as_mut_ptr().cast(), error.len()) };
+        if !ok { return Err(metal_error(&error)); }
+        Ok(submitted)
+    }
+
+    pub(crate) fn top_k(&self, m: &crate::checkpoint::Matrix<'_>, xs: &[&[f32]], k: usize)
+        -> Result<Option<Vec<crate::sampling::HeadRow>>, String>
+    {
+        use crate::sampling::{Candidate, HeadRow, MAX_TOP_K};
+        if !(1..=MAX_TOP_K).contains(&k) || m.rows == 0 || xs.len() > attention::MAX_ROUTED_ROWS {
+            return Ok(None);
         }
+        let k = k.min(m.rows);
+        let mut pairs = vec![Candidate::default(); xs.len() * k];
+        Ok(self.packed_head(m, xs, k, &mut [], &mut pairs)?.then(|| {
+            pairs.chunks_exact(k).map(|row| HeadRow::TopK(row.to_vec(), m.rows)).collect()
+        }))
+    }
+
+    pub(crate) fn greedy(&self, m: &crate::checkpoint::Matrix<'_>, xs: &[&[f32]]) -> Result<Vec<u32>, String> {
+        let mut tokens = vec![0; xs.len()];
+        if self.packed_head(m, xs, 0, &mut tokens, &mut [])? { return Ok(tokens); }
         // Staged linear jobs retain their eight-input cap even when the
         // packed vocabulary projection can consume the whole window.
         let mut ids = Vec::with_capacity(xs.len());
@@ -1147,6 +1193,60 @@ mod tests {
             // A losing -infinity at the very last ID must still reject the row.
             assert!(gpu.greedy(&m, &[&[1.], &[f32::MAX]]).unwrap_err().contains("non-finite"));
             assert_eq!(gpu.greedy(&m, &[&[1.]]).unwrap(), [expected[0]]);
+        }
+    }
+
+    #[test]
+    fn packed_top_k_matches_full_sort_and_seeded_draws() {
+        use crate::sampling::{Candidate, GenerationControls, HeadRow, MAX_TOP_K, SamplingParams, TokenSelector};
+        let gpu = Linear::new().unwrap();
+        for rows in [7, 513, 1057, 248_321] {
+            let mut values: Vec<f32> = (0..rows).map(|i| -1.0 - (i % 71) as f32).collect();
+            // Equal signed zeros in the first and last tiles. For a negative
+            // input the 32 winners share one tile, tied in groups of four.
+            values[0] = -0.;
+            values[rows - 1] = 0.;
+            if rows > 1024 {
+                for i in 0..MAX_TOP_K { values[512 + i] = -100.0 - (i / 4) as f32; }
+            }
+            let data = encoded(Dtype::F32, &values);
+            let packed = gpu.pack(1, &data, None, data.len()).unwrap();
+            let m = crate::checkpoint::Matrix { rows, width: 1, dtype: Dtype::F32, data: &data, packed: Some(&packed),
+                affine: None, quant: None, native_quant: None, fractional_q4: None };
+            let xs: &[&[f32]] = &[&[1.], &[-1.], &[0.]];
+            let logits = gpu.apply_batch(xs, m.packed, rows, m.dtype, m.data, None).unwrap();
+            let expected: Vec<_> = logits.iter().map(|xs| {
+                let mut ids: Vec<_> = xs.iter().enumerate().map(|(i, &logit)| Candidate { id: i as u32, logit }).collect();
+                ids.sort_by(|a, b| b.logit.partial_cmp(&a.logit).unwrap().then(a.id.cmp(&b.id)));
+                ids
+            }).collect();
+            for k in [1, 20, MAX_TOP_K] {
+                let before = gpu.waits();
+                let actual = gpu.top_k(&m, xs, k).unwrap().expect("packed GPU top-k must submit");
+                assert_eq!(gpu.waits() - before, 1);
+                assert_eq!(actual.len(), xs.len());
+                for (i, row) in actual.iter().enumerate() {
+                    let HeadRow::TopK(got, _) = row else { panic!("unexpected full-logits fallback") };
+                    assert_eq!(got, &expected[i][..k.min(rows)], "rows={rows} k={k} input={i}");
+                    for top_p in [0.78, 1.0] {
+                        let sampling = SamplingParams { temperature: 5., top_k: k, top_p, min_p: 0.05, seed: Some(123) };
+                        let mut full = TokenSelector::new(&GenerationControls { sampling, ..Default::default() }).unwrap();
+                        let mut reduced = full.clone();
+                        // An accumulation of -0 and +0 may produce +0. Pass
+                        // through the original sign to the CPU reference too.
+                        let reference = if i == 0 { &values } else { &logits[i] };
+                        for _ in 0..16 { assert_eq!(row.pick(Some(&mut reduced)), full.pick(reference)); }
+                    }
+                }
+            }
+            assert!(gpu.top_k(&m, xs, 0).unwrap().is_none());
+            assert!(gpu.top_k(&m, xs, MAX_TOP_K + 1).unwrap().is_none());
+            // Even a losing -infinity must survive every merge.
+            let mixed = gpu.top_k(&m, &[&[1.], &[f32::MAX], &[-1.], &[-f32::MAX]], 20).unwrap().unwrap();
+            assert_eq!(mixed[0].pick(None).unwrap(), expected[0][0].id);
+            assert!(mixed[1].pick(None).unwrap_err().contains("non-finite"));
+            assert_eq!(mixed[2].pick(None).unwrap(), expected[1][0].id);
+            assert!(mixed[3].pick(None).unwrap_err().contains("non-finite"));
         }
     }
 

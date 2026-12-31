@@ -116,6 +116,7 @@ pub struct Checkpoint {
     target_quant: Option<QuantFormat>,
     quant_lm_head: bool,
     act_quant: ActQuantMode,
+    sampling_defaults: crate::SamplingParams,
     entries: Vec<Entry>,
     entry_index: HashMap<String, usize>,
     entry_names: Vec<String>,
@@ -590,6 +591,8 @@ impl Checkpoint {
             &mut entry_names,
             &mut shards,
         )?;
+        let sampling_defaults = crate::SamplingParams::from_generation_config(
+            if gen_cfg.is_null() { &config["generation_config"] } else { &gen_cfg });
         let auto_mtp = config
             .get("mtp_config")
             .is_some_and(Value::is_object)
@@ -608,7 +611,7 @@ impl Checkpoint {
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
-            is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new() })
+            sampling_defaults, is_rax: false, is_standalone_file: false, rax_default_quant: None, rax_assets: HashMap::new() })
     }
 
     unsafe fn open_rax(path: &Path) -> Result<Self, String> {
@@ -670,6 +673,8 @@ impl Checkpoint {
         } else {
             None
         };
+        let sampling_defaults = crate::SamplingParams::from_generation_config(
+            if gen_cfg.is_null() { &config["generation_config"] } else { &gen_cfg });
         let auto_mtp = (!parts.is_standalone_file
             && config.get("mtp_config").is_some_and(Value::is_object))
             .then(|| crate::dspark::resolve_mtp_file(&dir))
@@ -705,6 +710,7 @@ impl Checkpoint {
             target_quant: None,
             quant_lm_head: false,
             act_quant: ActQuantMode::Auto,
+            sampling_defaults,
             is_rax: true,
             is_standalone_file: parts.is_standalone_file,
             rax_default_quant: parts.default_quant,
@@ -790,7 +796,10 @@ impl Checkpoint {
         field("fp", b"IRXKV-FP-2");
         field("state_rev", &crate::kv_store::KV_STATE_REVISION.to_le_bytes());
         field("crate", env!("CARGO_PKG_VERSION").as_bytes());
-        field("config", &serde_json::to_vec(&self.config).unwrap_or_default());
+        // Sorted keys keep the fingerprint independent of the config file's key order.
+        let mut config = self.config.clone();
+        config.sort_all_objects();
+        field("config", &serde_json::to_vec(&config).unwrap_or_default());
         field("model_type", self.text()["model_type"].as_str().unwrap_or("").as_bytes());
         field("rax", &[self.is_rax as u8, self.is_standalone_file as u8]);
         for (i, src) in self.sources.iter().enumerate() {
@@ -1248,6 +1257,9 @@ impl Checkpoint {
     pub fn is_eos(&self, token: u32) -> bool {
         self.eos.contains(&token)
     }
+
+    /// Sampling settings the model publishes in `generation_config.json`.
+    pub fn sampling_defaults(&self) -> crate::SamplingParams { self.sampling_defaults }
 
     pub fn eos_ids(&self) -> &[u32] {
         &self.eos
@@ -2583,6 +2595,37 @@ impl Checkpoint {
         let inputs: Vec<_> = prepared.iter().map(|v| v.as_ref()).collect();
         self.gpu()?.greedy(&m, &inputs)
             .map_err(|e| format!("{base}: {e}"))
+    }
+
+    /// A non-fused Qwen4 head (e.g. long prefill, cold replay). An unpacked
+    /// matrix or insufficient staging can always use the full-logits path.
+    pub(crate) fn sample_head<T: AsRef<[f32]>>(&self, base: &str, vocab: usize, inputs: &[T], k: Option<usize>)
+        -> Result<Vec<crate::sampling::HeadRow>, String>
+    {
+        if let Some(k) = k.filter(|_| !inputs.is_empty() && vocab > 0 && inputs.len() <= 4_194_304 / vocab) {
+            let weight = self.prepare_matrix(base, None)?;
+            let m = weight.view();
+            if m.rows == vocab && m.packed.is_some() {
+                let prepared = inputs.iter().map(|x| self.projection_input(base, x.as_ref(), m.width))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let xs: Vec<_> = prepared.iter().map(|x| x.as_ref()).collect();
+                if let Some(rows) = self.gpu()?.top_k(&m, &xs, k)? { return Ok(rows); }
+            }
+        }
+        Ok(self.head_logits(base, vocab, inputs)?.into_iter().map(crate::sampling::HeadRow::Logits).collect())
+    }
+
+    /// Vocabulary logits of final hidden rows, sharing head dispatches.
+    pub(crate) fn head_logits<T: AsRef<[f32]>>(&self, base: &str, vocab: usize, inputs: &[T]) -> Result<Vec<Vec<f32>>, String> {
+        let mut rows = Vec::with_capacity(inputs.len());
+        for tile in inputs.chunks(8) {
+            let jobs: Vec<_> = tile.iter().map(|x| (base, None, x.as_ref())).collect();
+            rows.extend(self.project_many(&jobs)?);
+        }
+        if rows.len() != inputs.len() || rows.iter().any(|row| row.len() != vocab) {
+            return Err(format!("{base}: invalid vocabulary projection size"));
+        }
+        Ok(rows)
     }
 
     pub fn expert(&self, base: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>, String> {

@@ -2114,11 +2114,15 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
     }
 }
 
+// On failure, `unstarted` tells whether the whole tape can be submitted again:
+// true only if none of it ran. KV compaction in a tape is not idempotent.
 bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                       const Projection *extra_projs, size_t extra_count,
                       const OpsBuf *extra_bufs, size_t extra_buf_count,
                       void *const *slabs, size_t slab_count,
+                      bool force_metal3, bool *unstarted,
                       char *error, size_t capacity) {
+    *unstarted = false;
     if (!handle) {
         report(error, capacity, @"Null Metal handle in emlx_ops_execute");
         return false;
@@ -2175,7 +2179,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
         id<MTLComputeCommandEncoder> enc = nil;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         EmlxMtl4State *m4 = NULL;
-        if (!step_prof && !ops_no_mtl4 && linear->mtl4) {
+        if (!step_prof && !ops_no_mtl4 && !force_metal3 && linear->mtl4) {
             if (@available(macOS 26.0, *)) {
                 m4 = (EmlxMtl4State *)linear->mtl4;
                 if (cmd_count * 512u < m4->u_cap) {
@@ -4264,6 +4268,8 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> wvals = ops_buf(c->b[4]) ?: xf;
                     id<MTLBuffer> lf16 = ops_buf(c->b[5]) ?: xf;
                     id<MTLBuffer> lfb = ops_buf(c->b[6]);
+                    // Sampling needs every score; the fused heads keep only each tile's best.
+                    bool keep_logits = (c->flags & 2u) != 0u;
                     bool bh_prepped = ((c->flags & 1u) != 0u &&
                                        xh != nil && xs != nil &&
                                        xh == prepped_xh_buf && c->b[1].off == prepped_xh_off &&
@@ -4272,7 +4278,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     prepped_xs_buf = nil; prepped_xs_off = 0;
                     id<MTLBuffer> wb = nil;
                     size_t w_off = 0, s_off = 0, b_off = 0;
-                    bool can_aff4 = (st->affine4_batch_head != nil && xf && xh && xs &&
+                    bool can_aff4 = (!keep_logits && st->affine4_batch_head != nil && xf && xh && xs &&
                                      bp.count >= 1u && bp.count <= 32u &&
                                      c->proj.layout.quant_fmt == 0u && c->proj.layout.bits == 4u &&
                                      c->proj.layout.group == 64u &&
@@ -4280,7 +4286,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                      bp.cols > 0u && (bp.cols & 63u) == 0u &&
                                      c->proj.rows >= bp.unpadded_vocab &&
                                      m5_bind_proj_direct(&c->proj, &wb, &w_off, &s_off, &b_off));
-                    bool can_aff456_nax = (!can_aff4 && st->affine456_batch_head_nax != nil &&
+                    bool can_aff456_nax = (!keep_logits && !can_aff4 && st->affine456_batch_head_nax != nil &&
                                            xf && xh && bp.write_f16 == 0u &&
                                            bp.count >= 2u && bp.count <= 16u &&
                                            c->proj.layout.quant_fmt == 0u &&
@@ -4408,6 +4414,9 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         }
                         uint32_t max_batch = (uint32_t)MIN((size_t)bp.count, (lfb.length - c->b[6].off) / row_bytes);
                         if (max_batch == 0u) max_batch = 1u;
+                        if (keep_logits && max_batch < bp.count) {
+                            OPS_FAIL(@"OpsLmHeadBatch cannot keep every row of logits");
+                        }
                         uint32_t tiles = (bp.unpadded_vocab + 511u) / 512u;
                         for (uint32_t t0 = 0u; t0 < bp.count; t0 += max_batch) {
                             uint32_t bn = MIN(max_batch, bp.count - t0);
@@ -5363,7 +5372,10 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     return false;
                 }
                 mtl4_commit_cb(m4, 0, nil);
-                if (!mtl4_signal_and_wait(m4, &linear->waits, error, capacity)) return false;
+                if (!mtl4_signal_and_wait(m4, &linear->waits, error, capacity)) {
+                    *unstarted = m4->last_fault == 1u && !mtl4_started(m4, 0);
+                    return false;
+                }
             }
         } else
 #endif

@@ -582,6 +582,8 @@ unsafe extern "C" {
         extra_buf_count: usize,
         slabs: *const *mut c_void,
         slab_count: usize,
+        force_metal3: bool,
+        unstarted: *mut bool,
         error: *mut c_char,
         capacity: usize,
     ) -> bool;
@@ -2103,10 +2105,12 @@ impl OpsTape {
     ) {
         self.lm_head_batch_prepped(
             proj, x_f32, x_h, x_sum, false, win_ids, win_vals, logits_f16, logits_fallback,
-            count, cols, vocab, unpadded_vocab, write_f16, softcap, n_tiles_stride,
+            count, cols, vocab, unpadded_vocab, write_f16, softcap, n_tiles_stride, false,
         );
     }
 
+    /// `keep_logits` leaves all `count` rows of scores in `logits_fallback`
+    /// (`[count, vocab]`, softcapped), which the fused argmax heads never write.
     #[allow(clippy::too_many_arguments)]
     pub fn lm_head_batch_prepped(
         &mut self,
@@ -2126,9 +2130,10 @@ impl OpsTape {
         write_f16: bool,
         softcap: f32,
         n_tiles_stride: usize,
+        keep_logits: bool,
     ) {
         let mut c = Self::blank(OP_LM_HEAD_BATCH);
-        c.flags = u32::from(xh_prepped);
+        c.flags = u32::from(xh_prepped) | (u32::from(keep_logits) << 1);
         c.proj = proj;
         c.b[0] = x_f32;
         c.b[1] = x_h;
@@ -2669,6 +2674,16 @@ impl OpsTape {
         if self.cmds.is_empty() {
             return Ok(());
         }
+        let mut unstarted = false;
+        match self.submit(gpu, slabs, false, &mut unstarted) {
+            // No dispatch ran. Retry this tape once via the status-checked Metal 3
+            // queue. Never replay a partial tape: KV compaction isn't idempotent.
+            Err(_) if unstarted => self.submit(gpu, slabs, true, &mut unstarted),
+            result => result,
+        }
+    }
+
+    fn submit(&self, gpu: &Linear, slabs: &[*mut c_void], force_metal3: bool, unstarted: &mut bool) -> Result<(), String> {
         let mut err = [0u8; 512];
         let ok = unsafe {
             emlx_ops_execute(
@@ -2681,6 +2696,8 @@ impl OpsTape {
                 self.extra_bufs.len(),
                 if slabs.is_empty() { ptr::null() } else { slabs.as_ptr() },
                 slabs.len(),
+                force_metal3,
+                unstarted,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
@@ -4274,6 +4291,33 @@ mod tests {
     }
 
     #[test]
+    fn ops_skipped_work_is_retried_and_partial_work_is_refused() {
+        // Without the check, a skipped tape leaves row zero at the prefill winner
+        // and all other speculative rows at their zero-initialized values.
+        let gpu = Linear::new().expect("Metal device");
+        let mut winners = OpsBuffer::new(&gpu, 16, true).unwrap();
+        winners.as_mut_slice::<u32>(4).copy_from_slice(&[328, 0, 0, 0]);
+        let mut fresh = OpsBuffer::new(&gpu, 16, true).unwrap();
+        fresh.as_mut_slice::<u32>(4).copy_from_slice(&[19669, 7, 13, 23]);
+        let mut tape = OpsTape::default();
+        tape.copy_buf(fresh.as_buf(), winners.as_buf(), 16);
+        if !gpu.inject_fault(0, false) { return; } // no Metal 4 queue here
+        let waits = gpu.waits();
+        tape.execute(&gpu, &[]).unwrap();
+        assert_eq!(gpu.waits() - waits, 2, "one lost submission and one retry");
+        assert_eq!(winners.as_slice::<u32>(4), &[19669, 7, 13, 23]);
+
+        // A partially executed tape may have already compacted the KV tree.
+        // Never replay it or publish a result, even when the queue signaled.
+        assert!(gpu.inject_fault(0, true));
+        let waits = gpu.waits();
+        let err = tape.execute(&gpu, &[]).unwrap_err();
+        assert!(err.contains("did not complete"), "{err}");
+        assert_eq!(gpu.waits() - waits, 1, "a partial tape must not run again");
+        tape.execute(&gpu, &[]).unwrap();
+    }
+
+    #[test]
     fn ops_execute_error_recovers_cleanly_on_metal4() {
         let gpu = Linear::new().expect("Metal device");
         // 1) Force an early error inside emlx_ops_execute (CopyBuf with NULL buffer).
@@ -4742,7 +4786,7 @@ mod tests {
                     t.lm_head_batch_prepped(
                         p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), true,
                         Some(c_ids.as_buf()), Some(c_vals.as_buf()), None, fb_lg.as_buf(),
-                        count, cols, rows, rows, false, 0.0, n_tiles,
+                        count, cols, rows, rows, false, 0.0, n_tiles, false,
                     );
                     t.execute(&gpu, &[]).unwrap();
                 }
@@ -4753,6 +4797,23 @@ mod tests {
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
                 assert!(md_v <= 1e-4, "count={count} lm_head_batch WAR mismatch: max_diff={md_v}");
+
+                // Sampling reads every row of scores, which the fused heads skip.
+                let plain = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+                let mut kept = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+                kept.as_mut_slice::<f32>(count * rows).fill(f32::NAN);
+                let mut t = OpsTape::default();
+                t.project(p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), plain.as_buf(), count, false);
+                t.lm_head_batch_prepped(
+                    p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), false,
+                    Some(c_ids.as_buf()), Some(c_vals.as_buf()), None, kept.as_buf(),
+                    count, cols, rows, rows, false, 20.0, n_tiles, true,
+                );
+                t.execute(&gpu, &[]).unwrap();
+                for (i, (a, b)) in plain.as_slice::<f32>(count * rows).iter().zip(kept.as_slice::<f32>(count * rows)).enumerate() {
+                    let want = (a / 20.0).tanh() * 20.0;
+                    assert!((want - b).abs() <= 1e-3, "count={count} kept logit {i}: {b}, expected {want}");
+                }
             }
         }
     }

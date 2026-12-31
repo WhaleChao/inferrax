@@ -132,7 +132,7 @@ impl Qwen4 {
             let Some(st) = layer.block.resident_state() else {
                 return skip(&format!("layer{li}_no_state"));
             };
-            if !st.is_clean_for_prefill(start, tokens.len()) {
+            if !st.is_clean_for_prefill(gpu, start, tokens.len()) {
                 return skip(&format!("layer{li}_not_clean(pos={},want={},span={})", st.shape_val().pos, start, tokens.len()));
             }
             let shape = st.shape_val();

@@ -17,6 +17,7 @@ use crate::ops::{
     OpsTreeKvLayerItem, OpsTreeKvParams, OpsTreeMeta,
 };
 use crate::quant::QuantFormat;
+use crate::sampling::{TokenSelector, Window};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -573,6 +574,16 @@ impl Scratch {
         self.part_splits = next;
         Ok(())
     }
+
+    /// Choices after a verification pass that kept `kept_rows` rows of scores.
+    fn window<'a>(&'a self, cfg: &Inkling2Config, greedy: &'a [u32], kept_rows: usize) -> Window<'a> {
+        Window {
+            greedy,
+            logits: self.logits.as_slice::<f32>(kept_rows * cfg.vocab),
+            stride: cfg.vocab,
+            vocab: cfg.unpadded_vocab,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -594,7 +605,7 @@ struct PendingMtpCommit {
 enum ChunkMode {
     Advance,
     EmitLast { need_logits: bool },
-    VerifyAll,
+    VerifyAll { keep_logits: bool },
 }
 
 pub(crate) struct Inkling2PromptSnap {
@@ -1638,6 +1649,8 @@ impl Inkling2 {
         capture_layers: Option<&[usize]>,
         emit_greedy: bool,
         save_hist: bool,
+        // One per row when verifying, or empty to take every argmax.
+        selectors: &mut [Option<TokenSelector>],
     ) -> Result<Option<(Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>)>, String> {
         let n_seqs = rows.len();
         let total_tokens: usize = rows.iter().map(|(_, t, _)| t.len()).sum();
@@ -1930,7 +1943,8 @@ impl Inkling2 {
             visit_mlp_conv_bufs,
             pending_conv_restores,
         };
-        let mode = if emit_greedy { ChunkMode::VerifyAll } else { ChunkMode::Advance };
+        let keep_logits = selectors.iter().flatten().any(|s| s.needs_logits());
+        let mode = if emit_greedy { ChunkMode::VerifyAll { keep_logits } } else { ChunkMode::Advance };
         let (_, flat_ids, mut flat_caps) = first.forward_chunk_impl(
             c,
             &flat_tokens,
@@ -1944,9 +1958,14 @@ impl Inkling2 {
 
         let mut all_ids = Vec::with_capacity(n_seqs);
         let mut all_caps = Vec::with_capacity(n_seqs);
-        for &(off, r_len, _) in &row_spans {
+        for (i, &(off, r_len, _)) in row_spans.iter().enumerate() {
             if emit_greedy {
-                all_ids.push(flat_ids[off..off + r_len].to_vec());
+                let sampler = selectors.get_mut(i).and_then(Option::as_mut).filter(|s| s.needs_logits());
+                all_ids.push(match sampler {
+                    Some(s) => first.scratch.window(&first.cfg, &[], total_tokens)
+                        .linear(off, &flat_tokens[off..off + r_len], Some(s))?,
+                    None => flat_ids[off..off + r_len].to_vec(),
+                });
             } else {
                 all_ids.push(Vec::new());
             }
@@ -1963,12 +1982,13 @@ impl Inkling2 {
         Ok(Some((all_ids, all_caps)))
     }
 
-    pub(crate) fn verify_greedy_capturing(
+    pub(crate) fn verify_capturing(
         &mut self,
         c: &Checkpoint,
         tokens: &[u32],
         start: usize,
         capture_layers: Option<&[usize]>,
+        selector: Option<&mut TokenSelector>,
     ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
         if tokens.is_empty() || tokens.len() > 16 {
             return Err(format!("inkling2 verify window {} out of 1..=16", tokens.len()));
@@ -1977,27 +1997,27 @@ impl Inkling2 {
         if self.pending_mtp_commit.is_some() {
             self.flush_pending_mtp(gpu)?;
         }
+        let sampled = selector.as_ref().is_some_and(|s| s.needs_logits());
         if tokens.len() == 1 {
-            let (_, ids, captured) = self.forward_chunk(
+            let (logits, greedy, captured) = self.forward_chunk(
                 c,
                 tokens,
                 start,
-                ChunkMode::EmitLast { need_logits: false },
+                ChunkMode::EmitLast { need_logits: sampled },
                 capture_layers,
                 None,
                 0,
             )?;
+            let vocab = self.cfg.unpadded_vocab;
+            let ids = Window { greedy: &greedy, logits: &logits, stride: vocab, vocab }.linear(0, tokens, selector)?;
             return Ok((ids, 0, captured));
         }
         self.ensure_conv_hist(gpu)?;
-        let (_, target_ids, mut captured) =
-            self.forward_chunk(c, tokens, start, ChunkMode::VerifyAll, capture_layers, None, 0)?;
-        let accepted = target_ids
-            .iter()
-            .zip(&tokens[1..])
-            .take_while(|(a, b)| a == b)
-            .count();
-        let keep = accepted + 1;
+        let mode = ChunkMode::VerifyAll { keep_logits: sampled };
+        let (_, greedy, mut captured) = self.forward_chunk(c, tokens, start, mode, capture_layers, None, 0)?;
+        let kept_rows = if sampled { tokens.len() } else { 0 };
+        let ids = self.scratch.window(&self.cfg, &greedy, kept_rows).linear(0, tokens, selector)?;
+        let keep = ids.len();
         if capture_layers.is_some() {
             captured.truncate(keep);
         }
@@ -2016,7 +2036,7 @@ impl Inkling2 {
                 need_kv_compact: false,
             });
         }
-        Ok((target_ids[..keep].to_vec(), 0, captured))
+        Ok((ids, 0, captured))
     }
 
     /// Speculative tree verification (`tokens.len() <= 16`, `parents[0] = -1`, `0 <= parents[i] < i`),
@@ -2028,6 +2048,7 @@ impl Inkling2 {
         parents: &[i8],
         start: usize,
         capture_layers: Option<&[usize]>,
+        mut selector: Option<&mut TokenSelector>,
     ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
         let n = tokens.len();
         if n != parents.len() || !(2..=16).contains(&n) || parents[0] != -1 {
@@ -2056,21 +2077,23 @@ impl Inkling2 {
         self.ensure_conv_hist(gpu)?;
         self.scratch.tree_meta.as_mut_slice::<OpsTreeMeta>(1)[0] = meta;
         let tree_buf = self.scratch.tree_meta.as_buf();
+        let sampled = selector.as_ref().is_some_and(|s| s.needs_logits());
         let (_, target_ids, mut captured) = self.forward_chunk(
             c,
             tokens,
             start,
-            ChunkMode::VerifyAll,
+            ChunkMode::VerifyAll { keep_logits: sampled },
             capture_layers,
             Some(tree_buf),
             0,
         )?;
+        let window = self.scratch.window(&self.cfg, &target_ids, if sampled { n } else { 0 });
         let mut path: Vec<u8> = Vec::with_capacity(n);
         let mut emitted: Vec<u32> = Vec::with_capacity(n);
         let mut cur = 0usize;
         path.push(0);
         loop {
-            let pred = target_ids[cur];
+            let pred = window.pick(cur, selector.as_deref_mut())?;
             emitted.push(pred);
             if let Some(child) =
                 (cur + 1..n).find(|&j| parents[j] as usize == cur && tokens[j] == pred)
@@ -2322,16 +2345,17 @@ impl Inkling2 {
         );
     }
 
-    fn encode_lm_head_verify_lora(&mut self, final_hidden: OpsBuf, count: usize, n_tiles: usize) {
+    fn encode_lm_head_verify_lora(&mut self, final_hidden: OpsBuf, count: usize, n_tiles: usize, keep_logits: bool) {
         let h = self.cfg.hidden;
         for t in 0..count {
             let h_t = final_hidden.at(t * h * 4);
+            let logits = self.scratch.logits.at(if keep_logits { t * self.cfg.vocab * 4 } else { 0 });
             self.tape.project(
                 self.lm_head,
                 h_t,
                 OpsBuf::NULL,
                 OpsBuf::NULL,
-                self.scratch.logits.as_buf(),
+                logits,
                 1,
                 false,
             );
@@ -2340,12 +2364,12 @@ impl Inkling2 {
                 self.lora_buf.as_ref(),
                 self.scratch.lora_tmp.as_buf(),
                 h_t,
-                self.scratch.logits.as_buf(),
+                logits,
                 self.head_lora,
                 1,
             );
             self.tape.logit_softcap_greedy(
-                self.scratch.logits.as_buf(),
+                logits,
                 self.scratch.win_ids.at(t * n_tiles * 4),
                 self.scratch.win_vals.at(t * n_tiles * 4),
                 self.cfg.vocab,
@@ -2491,12 +2515,18 @@ impl Inkling2 {
         let h = self.cfg.hidden;
         let eps = self.cfg.eps;
         let use_nax = count > 16;
-        let verify_mode = mode == ChunkMode::VerifyAll;
+        let verify_mode = matches!(mode, ChunkMode::VerifyAll { .. });
         let save_hist = batch_ctx.map_or(verify_mode, |bc| bc.save_hist);
         let inv_s5 = 5.0f32.sqrt().recip();
         let inv_s9 = 1.0f32 / 3.0f32;
 
         self.ensure_scratch(gpu, count)?;
+        if mode == (ChunkMode::VerifyAll { keep_logits: true }) {
+            let row = self.cfg.vocab * 4;
+            if self.scratch.logits.bytes() < count * row {
+                self.scratch.logits = OpsBuffer::new(gpu, count.max(MAX_BATCH_TOKENS) * row, true)?;
+            }
+        }
         if batch_ctx.is_none() {
             if count <= 16 {
                 let k_hi = base_pos + count;
@@ -4212,15 +4242,16 @@ impl Inkling2 {
                 }
             }
             match mode {
-                ChunkMode::VerifyAll => {
+                ChunkMode::VerifyAll { keep_logits } => {
                     if self.head_lora.is_some() {
-                        self.encode_lm_head_verify_lora(final_all, count, n_tiles);
+                        self.encode_lm_head_verify_lora(final_all, count, n_tiles, keep_logits);
                     } else {
-                        self.tape.lm_head_batch(
+                        self.tape.lm_head_batch_prepped(
                             self.lm_head,
                             final_all,
                             self.scratch.x_h.as_buf(),
                             self.scratch.x_sum.as_buf(),
+                            false,
                             Some(self.scratch.win_ids.as_buf()),
                             Some(self.scratch.win_vals.as_buf()),
                             None,
@@ -4232,6 +4263,7 @@ impl Inkling2 {
                             false,
                             self.cfg.final_logit_softcap,
                             n_tiles,
+                            keep_logits,
                         );
                     }
                 }
@@ -4303,7 +4335,7 @@ impl Inkling2 {
         } else {
             match mode {
                 ChunkMode::Advance => {}
-                ChunkMode::VerifyAll => {
+                ChunkMode::VerifyAll { keep_logits } => {
                     if count <= 16 && (h & 3) == 0 && n_blocks < 20 {
                         self.tape.attn_residual_norm(
                             self.scratch.blocks.as_buf(),
@@ -4345,13 +4377,14 @@ impl Inkling2 {
                         );
                     }
                     if self.head_lora.is_some() {
-                        self.encode_lm_head_verify_lora(self.scratch.x_norm[0].as_buf(), count, n_tiles);
+                        self.encode_lm_head_verify_lora(self.scratch.x_norm[0].as_buf(), count, n_tiles, keep_logits);
                     } else {
-                        self.tape.lm_head_batch(
+                        self.tape.lm_head_batch_prepped(
                             self.lm_head,
                             self.scratch.x_norm[0].as_buf(),
                             self.scratch.x_h.as_buf(),
                             self.scratch.x_sum.as_buf(),
+                            false,
                             Some(self.scratch.win_ids.as_buf()),
                             Some(self.scratch.win_vals.as_buf()),
                             None,
@@ -4363,6 +4396,7 @@ impl Inkling2 {
                             false,
                             self.cfg.final_logit_softcap,
                             n_tiles,
+                            keep_logits,
                         );
                     }
                 }

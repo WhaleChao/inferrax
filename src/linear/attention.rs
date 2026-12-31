@@ -2,6 +2,7 @@
 //! borrowed from the checkpoint. Only this sequence owns the private Metal state.
 use super::{Linear, NativeProjection, all_finite, c_char, c_void, metal_error, ptr};
 use crate::checkpoint::{Checkpoint, Matrix};
+use crate::sampling::{Candidate, HeadRow};
 mod prefix;
 pub(crate) use prefix::LogPool;
 use prefix::{DeltaLog, Recording};
@@ -11,6 +12,7 @@ use std::rc::Rc;
 // Flattened (request, position) rows, not independent sequences. Keep the
 // native status bits, route buffers and Rust pointer tables in agreement.
 pub(crate) const MAX_ROUTED_ROWS: usize = 16;
+const LOST_REPAIR: &str = "a background Metal state repair did not complete";
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
@@ -166,6 +168,9 @@ pub(crate) struct State {
     // The next Delta update reads the preserved prefix, writing only to memory.
     from_backup: bool,
     poisoned: bool,
+    // Latest background repair that wrote this state. It may still be in flight,
+    // so only the next wait shows whether it ran. `restore` must not clear it.
+    repair: u64,
     max_pos: usize,
 }
 
@@ -550,8 +555,10 @@ struct FinalTail {
     norm_buf: *mut c_void,
     lm_head: *const NativeProjection,
     tokens: *mut u32,
+    candidates: *mut Candidate,
     hidden: *mut f32,
     pre_mixer: *mut f32,
+    top_k: u32,
     eps: f32,
     head_last_only: bool,
     need_hidden: bool,
@@ -572,6 +579,7 @@ pub(crate) struct CachedFinalBindings {
 pub(crate) enum FinalSpec<'a> {
     Cached {
         bindings: CachedFinalBindings,
+        top_k: usize,
         head_last_only: bool,
         need_hidden: bool,
         need_pre_mixer: bool,
@@ -582,6 +590,7 @@ pub(crate) enum FinalSpec<'a> {
         norm: std::borrow::Cow<'a, [f32]>,
         norm_buf: Option<&'a super::Packed>,
         lm_head: Option<Matrix<'a>>,
+        top_k: usize,
         head_last_only: bool,
         need_hidden: bool,
         need_pre_mixer: bool,
@@ -590,7 +599,7 @@ pub(crate) enum FinalSpec<'a> {
 
 pub(crate) struct FinalOut {
     pub hidden: Vec<Vec<f32>>,
-    pub tokens: Option<Vec<u32>>,
+    pub head: Option<Vec<HeadRow>>,
     pub pre_mixer: Vec<Vec<f32>>,
 }
 
@@ -661,8 +670,10 @@ pub(crate) fn final_mixer(gpu: &Linear, spec: &FinalSpec<'_>, streams: &[&[f32]]
         norm_buf: spec_norm_buf.map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
         lm_head: ptr::null(),
         tokens: ptr::null_mut(),
+        candidates: ptr::null_mut(),
         hidden: hidden.as_mut_ptr(),
         pre_mixer: ptr::null_mut(),
+        top_k: 0,
         eps,
         head_last_only: false,
         need_hidden: true,
@@ -814,7 +825,7 @@ impl State {
             shape, qsa, weights: Rc::new(weights), weights_buf: None, pool: ptr::null_mut(),
             memory: ptr::null_mut(), backup: ptr::null_mut(),
             qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
-            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
+            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, repair: 0, max_pos: 2048,
         })
     }
 
@@ -827,7 +838,7 @@ impl State {
             shape, qsa, weights, weights_buf, pool: ptr::null_mut(),
             memory: ptr::null_mut(), backup: ptr::null_mut(),
             qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
-            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
+            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, repair: 0, max_pos: 2048,
         }
     }
 
@@ -846,7 +857,11 @@ impl State {
     pub(crate) fn qsa_ptrs_mut(&mut self) -> (*mut *mut c_void, *mut *mut c_void) {
         (&mut self.qsa_raw_k, &mut self.qsa_block_k)
     }
-    pub(crate) fn is_clean_for_prefill(&self, pos: usize, span: usize) -> bool {
+    /// Also waits for a repair in flight, so a damaged state is never copied or extended.
+    pub(crate) fn is_clean_for_prefill(&self, gpu: &Linear, pos: usize, span: usize) -> bool {
+        self.is_clean(pos, span) && !gpu.repair_lost(self.repair, true)
+    }
+    fn is_clean(&self, pos: usize, span: usize) -> bool {
         !self.poisoned
             && !self.from_backup
             && self.recording.is_none()
@@ -887,6 +902,7 @@ impl State {
         self.from_backup = false;
         self.recording = None;
         self.poisoned = false;
+        self.repair = 0;
         self.max_pos = src.max_pos;
     }
     pub(crate) fn restore_prompt_meta(&mut self, pos: usize, qk_slot: u32) {
@@ -895,6 +911,7 @@ impl State {
         self.backup_qk_slot = qk_slot;
         self.from_backup = false;
         self.recording = None;
+        self.repair = 0;
     }
 
     /// Bytes of one interleaved GQA KV token row (mirrors native `gqa_kv_token_bytes`).
@@ -1016,7 +1033,7 @@ impl State {
             return None;
         }
         let (spos, qk_slot, max_pos) = (r.u32()? as usize, r.u32()?, r.usize()?);
-        if spos != pos || max_pos != self.max_pos || pos > self.max_pos || !self.is_clean_for_prefill(0, 0)
+        if spos != pos || max_pos != self.max_pos || pos > self.max_pos || !self.is_clean(0, 0)
             || !self.memory.is_null() || !self.qsa_raw_k.is_null() || !self.qsa_block_k.is_null()
         {
             return None;
@@ -1214,6 +1231,10 @@ impl State {
         let (advanced, output) = unsafe { submit(gpu, &[layer], xs, width, &[], ptr::null_mut()) }
             .inspect_err(|_| self.poisoned = true)?;
         if advanced == 0 { return Err("attention staging capacity exceeded".into()); }
+        if gpu.repair_lost(self.repair, false) {
+            self.poisoned = true;
+            return Err(LOST_REPAIR.into());
+        }
         self.shape.pos += xs.len() as u32;
         if self.shape.conv > 1 {
             self.qk_slot = if self.from_backup { 0 } else { self.qk_slot ^ 1 };
@@ -1589,19 +1610,20 @@ impl State {
             }
             descriptors.push(item);
         }
-        // Prepare optional fused final mixer (+ optional greedy lm_head) when
+        // Prepare optional fused final mixer (+ optional reduced lm_head) when
         // every layer in this span is bound and final weights are GPU-packed.
         let tail_down;
         let tail_up;
         let mut tail_head = None;
         let mut tail_tokens = [0u32; MAX_ROUTED_ROWS];
+        let mut tail_candidates = Vec::new();
         let mut tail_head_count = 0usize;
         let mut tail_storage = None;
         let mut tail_need_hidden = true;
         let mut tail_need_pre_mixer = false;
         if work.len() == layers.len() {
             match final_spec.as_ref() {
-                Some(FinalSpec::Cached { bindings: b, head_last_only, need_hidden, need_pre_mixer })
+                Some(FinalSpec::Cached { bindings: b, top_k, head_last_only, need_hidden, need_pre_mixer })
                     if b.channels == channels && b.width == width =>
                 {
                     tail_down = b.down;
@@ -1629,6 +1651,8 @@ impl State {
                         norm_buf: b.norm_buf,
                         lm_head: tail_head.as_ref().map_or(ptr::null(), |p| p as *const _),
                         tokens: if tail_head.is_some() { tail_tokens.as_mut_ptr() } else { ptr::null_mut() },
+                        candidates: ptr::null_mut(),
+                        top_k: *top_k as u32,
                         hidden: scratch.tail_hidden.as_mut_ptr(),
                         pre_mixer: if tail_need_pre_mixer { scratch.tail_pre_mixer.as_mut_ptr() } else { ptr::null_mut() },
                         eps,
@@ -1638,7 +1662,7 @@ impl State {
                         head_completed: false,
                     });
                 }
-                Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, head_last_only, need_hidden, need_pre_mixer })
+                Some(FinalSpec::Dynamic { down, up, norm, norm_buf, lm_head, top_k, head_last_only, need_hidden, need_pre_mixer })
                     if down.packed.is_some() && up.packed.is_some()
                         && norm.len() == channels && down.width == channels
                         && up.rows == channels && up.width == down.rows =>
@@ -1670,6 +1694,8 @@ impl State {
                         norm_buf: norm_buf.map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
                         lm_head: tail_head.as_ref().map_or(ptr::null(), |p| p as *const _),
                         tokens: if tail_head.is_some() { tail_tokens.as_mut_ptr() } else { ptr::null_mut() },
+                        candidates: ptr::null_mut(),
+                        top_k: *top_k as u32,
                         hidden: scratch.tail_hidden.as_mut_ptr(),
                         pre_mixer: if tail_need_pre_mixer { scratch.tail_pre_mixer.as_mut_ptr() } else { ptr::null_mut() },
                         eps,
@@ -1680,6 +1706,13 @@ impl State {
                     });
                 }
                 _ => {}
+            }
+        }
+        if let (Some(t), Some(head)) = (&mut tail_storage, &tail_head) {
+            if t.top_k > 0 {
+                t.top_k = t.top_k.min(head.rows as u32);
+                tail_candidates.resize(tail_head_count * t.top_k as usize, Candidate::default());
+                t.candidates = tail_candidates.as_mut_ptr();
             }
         }
         let tail_ptr = tail_storage.as_mut().map_or(ptr::null_mut(), |t| t as *mut FinalTail);
@@ -1755,6 +1788,13 @@ impl State {
                 for row in group { row.failure = Some(error); }
             }
         }
+        // The wait above also covered the repair before this pass. Fail only the
+        // sequence whose state was not repaired.
+        for (r, group) in rows.chunks_mut(span).enumerate() {
+            if layers[..advanced].iter().any(|l| l.states.iter().nth(r).is_some_and(|s| gpu.repair_lost(s.repair, false))) {
+                for row in group { row.failure = Some(LOST_REPAIR); }
+            }
+        }
         {
             let RoutedScratch { ids: ref scratch_ids, scores: ref scratch_scores, selected: ref mut scratch_selected, .. } = *scratch;
             for (li, (layer, slot)) in layers.iter_mut().zip(work.iter()).take(advanced).enumerate() {
@@ -1812,16 +1852,23 @@ impl State {
             } else {
                 Vec::new()
             };
+            let head = t.head_completed.then(|| {
+                if t.top_k == 0 {
+                    tail_tokens[..tail_head_count].iter().copied().map(HeadRow::Greedy).collect()
+                } else {
+                    let vocab = tail_head.as_ref().expect("completed head").rows;
+                    tail_candidates.chunks_exact(t.top_k as usize).map(|r| HeadRow::TopK(r.to_vec(), vocab)).collect()
+                }
+            });
             if t.head_completed && !tail_need_hidden {
-                return Some(FinalOut { hidden: Vec::new(), tokens: Some(tail_tokens[..tail_head_count].to_vec()), pre_mixer });
+                return Some(FinalOut { hidden: Vec::new(), head, pre_mixer });
             }
             let th = &scratch.tail_hidden[..streams.len() * width];
             if !all_finite(th) {
                 return None;
             }
             let hidden = th.chunks_exact(width).map(|c| c.to_vec()).collect();
-            let tokens = t.head_completed.then(|| tail_tokens[..tail_head_count].to_vec());
-            Some(FinalOut { hidden, tokens, pre_mixer })
+            Some(FinalOut { hidden, head, pre_mixer })
         });
         Ok((advanced, rows, final_out))
     }
@@ -2087,6 +2134,36 @@ mod tests {
                     start += 1;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lost_background_repair_fails_only_its_own_sequence() {
+        let gpu = Linear::new().unwrap();
+        let one = 1_f32.to_le_bytes();
+        let qkv = [one; 3].concat();
+        let jobs = [column(&qkv), column(&one), column(&one), column(&one), column(&one)];
+        let verify = |state: &mut State| {
+            assert!(State::save(&gpu, std::iter::once(&mut *state), 1).unwrap());
+            assert!(State::record(&gpu, std::iter::once(&mut *state), 1, 2, 1 << 20, None));
+            state.steps(&gpu, &jobs, &[&[0.5], &[-1.]], 1, 0.).unwrap();
+            State::accept(&gpu, std::iter::once(state), 1, 2, 1).unwrap();
+        };
+        for partial in [false, true] {
+            let mut states = [scalar_chain(1), scalar_chain(1), scalar_chain(1)];
+            for state in &mut states { state.step(&gpu, &jobs, &[1.], 0, 0.).unwrap(); }
+            let [lost, peer, serial] = &mut states;
+            if !gpu.inject_fault(2, partial) { return; } // no Metal 4 queue here
+            verify(lost);
+            // The peer's own wait is the first to notice, but it must not fail.
+            verify(peer);
+            serial.step(&gpu, &jobs, &[0.5], 1, 0.).unwrap();
+            assert!(!lost.is_clean_for_prefill(&gpu, 2, 0), "a damaged state must not be cached");
+            assert!(peer.is_clean_for_prefill(&gpu, 2, 0));
+            assert_eq!(lost.step(&gpu, &jobs, &[1.], 2, 0.).unwrap_err(), LOST_REPAIR);
+            lost.restore(2);
+            assert_eq!(lost.step(&gpu, &jobs, &[1.], 2, 0.).unwrap_err(), LOST_REPAIR, "restore cannot undo it");
+            assert_eq!(peer.step(&gpu, &jobs, &[1.], 2, 0.).unwrap(), serial.step(&gpu, &jobs, &[1.], 2, 0.).unwrap());
         }
     }
 

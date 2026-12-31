@@ -334,7 +334,7 @@ impl Qwen4Mtp {
         let mut cpu_snaps = Vec::new();
         for l in &mut self.layers {
             if let Some(st) = l.block.resident_state() {
-                if !st.is_clean_for_prefill(self.committed_pos, 0) {
+                if !st.is_clean_for_prefill(gpu, self.committed_pos, 0) {
                     return None;
                 }
                 qk_slots.push(st.qk_slot());
@@ -430,7 +430,7 @@ impl Qwen4Mtp {
         let mut mask = Vec::with_capacity(self.layers.len());
         for l in &mut self.layers {
             let st = l.block.resident_state()?;
-            if !st.is_clean_for_prefill(self.committed_pos, 0) {
+            if !st.is_clean_for_prefill(gpu, self.committed_pos, 0) {
                 return None;
             }
             let mem = st.memory_ptr();
@@ -596,7 +596,7 @@ impl Qwen4Mtp {
                         s.final_ids,
                         s.lm_head_id,
                         Some(&s.cached_final),
-                        Some((head, true)),
+                        super::Head::for_rows(head, true, [Some(0)]),
                         false,
                         true,
                     )?
@@ -644,8 +644,8 @@ impl Qwen4Mtp {
                             .pre_mixer
                             .pop()
                             .ok_or("missing Qwen4 MTP pre-mixer residual")?;
-                        let tok = if let Some(mut toks) = out.tokens {
-                            toks.pop()
+                        let tok = if let Some(mut rows) = out.head {
+                            rows.pop().map(|row| row.pick(None)).transpose()?
                         } else if let Some(h) = out.hidden.pop() {
                             Some(
                                 c.greedy_head(head, vocab, &[&h])?
@@ -906,6 +906,7 @@ impl Qwen4Mtp {
     /// complete GPU state at `committed_pos` (same buffer set as [`Self::clone_live`]).
     pub(crate) fn export_ssd(
         &mut self,
+        gpu: &crate::linear::Linear,
         w: &mut crate::kv_store::MetaWriter,
         ptrs: &mut Vec<*mut std::ffi::c_void>,
         lens: &mut Vec<usize>,
@@ -925,7 +926,7 @@ impl Qwen4Mtp {
         let committed = self.committed_pos;
         for l in &mut self.layers {
             let st = l.block.resident_state()?;
-            if !st.is_clean_for_prefill(committed, 0) {
+            if !st.is_clean_for_prefill(gpu, committed, 0) {
                 return None;
             }
             st.export_ssd(w, ptrs, lens)?;
