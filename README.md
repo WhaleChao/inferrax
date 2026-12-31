@@ -96,6 +96,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:11559 ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPI
 - **Pre-packed `.rax` checkpoints & native HF Hub client**: 256-byte-aligned pre-quantized single-file or sharded `.rax` archives with embedded config/tokenizer/vision metadata and SHA-256 checksums, plus a pure-Rust TLS Hugging Face Hub client (`Range` resume, `--offline`, LFS/multipart `push`).
 - **Agent harnesses & endpoints**: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), `/health`, loopback-only `POST /v1/cache/clear`, native float ViT + 3D MRoPE image input (Qwen4/Qwen3.5), and `launch` integration for `xerxes`, `hermes`, `claude`, `codex`, and `opencode`.
 - **Sampling & tool names**: Requests accept `temperature`, `top_p`, `top_k`, `min_p`, and `seed`; omitted fields use the model's `generation_config.json` (send `"temperature": 0` for greedy). Only tools declared in the request are returned as tool calls. Qwen, Mistral, and Inkling-2 cannot generate other names; for DeepSeek and Muse, undeclared calls are returned as text.
+- **Tools added mid-chat**: `/v1/chat/completions` accepts `{"role": "system", "tools": [...]}` messages. The new tools become callable from that point, and the prompt before it stays cached. `/v1/models` advertises this as `supports_dynamic_tools`.
 
 ## Persistent SSD prefix cache
 

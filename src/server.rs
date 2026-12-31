@@ -901,6 +901,78 @@ impl ChatTokenizer {
         ToolNameGrammar::build(markers, &headers, |text| self.token_for_text(text)).map(Arc::new)
     }
 
+    /// Whether a system message can add tools mid-chat without changing earlier tokens.
+    /// Raw prompts have no tools, and Mistral templates without a system block move
+    /// system text into a later user message.
+    fn supports_dynamic_tools(&self) -> bool {
+        match self.kind {
+            TemplateKind::Raw => false,
+            TemplateKind::Mistral => self.mistral_sys_open.is_some() && self.mistral_sys_close.is_some(),
+            _ => true,
+        }
+    }
+
+    /// Write the tools that system messages add mid-chat (`{"role": "system", "tools": [...]}`)
+    /// into those messages, so the tool list at the top and the cached prompt stay the same.
+    /// `messages` must be parsed from `body`. Returns every tool the model may call.
+    fn announce_tools(
+        &self,
+        body: &Value,
+        messages: &mut [ChatMessage],
+        tools: &[ToolSpec],
+        choice: &ToolChoice,
+    ) -> Vec<ToolSpec> {
+        let mut callable = tools.to_vec();
+        let items = body.get("messages").and_then(Value::as_array).into_iter().flatten();
+        // Parsing keeps one message per item and only ever reorders tool results.
+        for (item, msg) in items.zip(messages) {
+            if !matches!(msg.role.as_str(), "system" | "developer") {
+                continue;
+            }
+            let added = parse_openai_tools(item.get("tools"));
+            if added.is_empty() {
+                continue;
+            }
+            if *choice != ToolChoice::None {
+                if !msg.content.is_empty() {
+                    msg.content.push_str("\n\n");
+                }
+                msg.content.push_str(&self.render_added_tools(&added, callable.is_empty()));
+            }
+            for tool in added {
+                match callable.iter_mut().find(|t| t.name == tool.name) {
+                    Some(known) => *known = tool,
+                    None => callable.push(tool),
+                }
+            }
+        }
+        callable
+    }
+
+    /// Definitions in the format this template uses at the top of the prompt. The call
+    /// instructions are repeated only if the prompt has none yet (`first`).
+    fn render_added_tools(&self, added: &[ToolSpec], first: bool) -> String {
+        let lines = |spec: fn(&ToolSpec) -> Value| {
+            added.iter().map(|t| template_json(&spec(t))).collect::<Vec<_>>().join("\n")
+        };
+        let definitions = match self.kind {
+            TemplateKind::Qwen4 | TemplateKind::ChatMl if first => return render_qwen_tools(added),
+            TemplateKind::Qwen35 if first => return render_qwen35_tools(added),
+            TemplateKind::MuseGlimmer if first => return render_muse_tool_defs(added),
+            TemplateKind::DeepSeekV41 if first => return render_deepseek_v41_tools(added),
+            TemplateKind::Qwen4 | TemplateKind::ChatMl | TemplateKind::Qwen35 => {
+                format!("<tools>\n{}\n</tools>", lines(tool_spec_json))
+            }
+            TemplateKind::MuseGlimmer => {
+                added.iter().map(render_muse_fn_line).collect::<String>().trim_start().to_owned()
+            }
+            TemplateKind::DeepSeekV41 => lines(tool_function_json),
+            TemplateKind::Inkling2 => render_inkling2_tools(added),
+            TemplateKind::Mistral | TemplateKind::Raw => render_mistral_tools_json(added),
+        };
+        format!("The following tools are now available. Call them like any other tool:\n\n{definitions}")
+    }
+
     #[cfg(test)]
     fn decode_ids(&self, ids: &[u32]) -> Result<String, String> {
         self.decode_ids_mode(ids, true)
@@ -1553,19 +1625,6 @@ impl ChatTokenizer {
                 let end_samp = self.ink_end_sampling;
 
                 if !effective_tools.is_empty() {
-                    // This template sorts keys and omits spaces.
-                    let mut specs: Value = effective_tools
-                        .iter()
-                        .map(|t| {
-                            json!({
-                                "description": t.description,
-                                "name": t.name,
-                                "parameters": t.parameters,
-                                "type": "function",
-                            })
-                        })
-                        .collect();
-                    specs.sort_all_objects();
                     ids.push(m_sys);
                     ids.extend(self.encode_plain("tool_declare")?);
                     if let Some(cx) = c_xml {
@@ -1573,7 +1632,7 @@ impl ChatTokenizer {
                     } else {
                         ids.push(c_text);
                     }
-                    ids.extend(self.encode_plain(&specs.to_string())?);
+                    ids.extend(self.encode_plain(&render_inkling2_tools(effective_tools))?);
                     ids.push(end_msg);
                     boundaries.push(ids.len());
                 }
@@ -2272,6 +2331,23 @@ fn tool_spec_json(t: &ToolSpec) -> Value {
 
 fn render_mistral_tools_json(tools: &[ToolSpec]) -> String {
     template_json(&tools.iter().map(tool_spec_json).collect())
+}
+
+/// Inkling-2 sorts keys and omits spaces.
+fn render_inkling2_tools(tools: &[ToolSpec]) -> String {
+    let mut specs: Value = tools
+        .iter()
+        .map(|t| {
+            json!({
+                "description": t.description,
+                "name": t.name,
+                "parameters": t.parameters,
+                "type": "function",
+            })
+        })
+        .collect();
+    specs.sort_all_objects();
+    specs.to_string()
 }
 
 fn render_mistral_tool_calls_json(calls: &[ToolCall]) -> String {
@@ -5471,6 +5547,7 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
         &state.config.default_thinking,
         state.vision_config.is_some(),
     );
+    card["supports_dynamic_tools"] = json!(state.tokenizer.supports_dynamic_tools());
     state.harness.decorate_model_card(&mut card);
     card
 }
@@ -6856,6 +6933,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         parallel_tool_calls: val.get("parallel_tool_calls").and_then(Value::as_bool),
         preserve_thinking: parse_preserve_thinking(&val),
     };
+    let callable = state.tokenizer.announce_tools(&val, &mut messages, &tools, &opts.tool_choice);
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
         .tokenizer
         .render_chat_multimodal(
@@ -6900,7 +6978,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
 
     let seq_num = state.next_id();
     let req_id = format!("chatcmpl-{seq_num}");
-    let controls = match state.generation_controls(&val, &tools, &opts, initial_think_close.is_some()) {
+    let controls = match state.generation_controls(&val, &callable, &opts, initial_think_close.is_some()) {
         Ok(c) => c,
         Err(e) => {
             openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
@@ -6937,7 +7015,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     let mut guard = ActiveRequestGuard::new(state, req_id.clone());
     let cached_tokens = cache_lookup.cached_tokens;
     let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
-    parser.set_tools(&tools);
+    parser.set_tools(&callable);
     let created = unix_now();
 
     if do_stream {
@@ -10223,6 +10301,86 @@ mod tests {
         // No single call token: these rely on the parser check alone.
         let muse = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
         assert!(load_chat_tokenizer("muse_glimmer", &muse, vec![]).tool_name_grammar(&tools).is_none());
+    }
+
+    #[test]
+    fn tools_added_mid_chat_keep_the_earlier_prompt_and_become_callable() {
+        let im = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"];
+        let mistral = [
+            "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[ARGS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
+        ];
+        let inkling = [
+            "<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>", "<|end_message|>",
+            "<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>",
+        ];
+        let muse = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+        let deepseek = [
+            "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>", "<｜Assistant｜>",
+            "<think>", "</think>",
+        ];
+        let tool = |name: &str, param: &str| {
+            json!({"type": "function", "function": {"name": name, "description": "d", "parameters":
+                {"type": "object", "properties": {param: {"type": "string"}}}}})
+        };
+        let mut body = json!({
+            "tools": [tool("ToolSearchTool", "query")],
+            "messages": [
+                {"role": "system", "content": "rules"},
+                {"role": "user", "content": "make it"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ToolSearchTool", "arguments": "{\"query\":\"a\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "loaded"}
+            ]
+        });
+        let before = body.clone();
+        body["messages"].as_array_mut().unwrap().push(json!({"role": "system", "tools": [tool("ArtifactTool", "kind")]}));
+        let tools = parse_openai_tools(body.get("tools"));
+        let opts = RenderOptions::default();
+
+        for (model, specials, kind) in [
+            ("qwen4_moe_text", &im[..], TemplateKind::Qwen4),
+            ("qwen3_5_text", &im[..], TemplateKind::Qwen35),
+            ("other", &im[..], TemplateKind::ChatMl),
+            ("mistral", &mistral[..], TemplateKind::Mistral),
+            ("inkling2_loop", &inkling[..], TemplateKind::Inkling2),
+            ("muse_glimmer", &muse[..], TemplateKind::MuseGlimmer),
+            ("deepseek_v41", &deepseek[..], TemplateKind::DeepSeekV41),
+        ] {
+            let ct = load_chat_tokenizer(model, specials, vec![1]);
+            assert!(ct.kind == kind, "{model}");
+            assert!(ct.supports_dynamic_tools(), "{model}");
+
+            let mut msgs = parse_openai_messages(&before).unwrap();
+            assert_eq!(ct.announce_tools(&before, &mut msgs, &tools, &ToolChoice::Auto), tools, "{model}");
+            let (old, _, bounds) = ct.render_chat(&msgs, &tools, "high", &opts).unwrap();
+
+            let mut msgs = parse_openai_messages(&body).unwrap();
+            let callable = ct.announce_tools(&body, &mut msgs, &tools, &ToolChoice::Auto);
+            let names: Vec<&str> = callable.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["ToolSearchTool", "ArtifactTool"], "{model}");
+            let (new, _, _) = ct.render_chat(&msgs, &tools, "high", &opts).unwrap();
+
+            // Everything up to the end of the last old message is unchanged.
+            let end = *bounds.last().unwrap();
+            assert_eq!(new[..end], old[..end], "{model}");
+            let added = ct.decode_ids_mode(&new[end..], false).unwrap();
+            assert!(added.contains("\"ArtifactTool\"") && added.contains("\"kind\""), "{model}: {added}");
+            assert!(!added.contains("ToolSearchTool"), "{model}: {added}");
+
+            // `tool_choice: "none"` hides them, like the tools at the top.
+            let mut msgs = parse_openai_messages(&body).unwrap();
+            ct.announce_tools(&body, &mut msgs, &tools, &ToolChoice::None);
+            assert!(msgs.last().unwrap().content.is_empty(), "{model}");
+        }
+
+        // Without tools at the top, the message also has to explain how to call one.
+        let ct = load_chat_tokenizer("qwen4_moe_text", &im, vec![1]);
+        let mut msgs = parse_openai_messages(&body).unwrap();
+        ct.announce_tools(&body, &mut msgs, &[], &ToolChoice::Auto);
+        assert!(msgs.last().unwrap().content.contains("<tool_call>"));
+        assert!(!load_chat_tokenizer("mistral", &["<s>", "</s>", "[INST]", "[/INST]"], vec![1]).supports_dynamic_tools());
     }
 
     #[test]

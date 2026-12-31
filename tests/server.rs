@@ -193,6 +193,7 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     assert_eq!(v["object"], "list");
     assert_eq!(v["data"][0]["id"], "test-model");
     assert_eq!(v["data"][0]["max_model_len"], 48);
+    assert_eq!(v["data"][0]["supports_dynamic_tools"], true);
 
     let (st, hdr, _) = http_call(addr, "OPTIONS", "/v1/messages", None);
     assert_eq!(st, 204);
