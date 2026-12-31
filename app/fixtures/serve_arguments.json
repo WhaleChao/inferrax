@@ -1,0 +1,132 @@
+{
+  "cases": [
+    {
+      "name": "unset controls emit nothing",
+      "model": "Inferrax/Qwen4-35B-A3B-rax",
+      "options": {},
+      "args": [
+        "serve", "--model", "Inferrax/Qwen4-35B-A3B-rax",
+        "--host", "127.0.0.1", "--port", "11559", "--plain"
+      ],
+      "expect": {
+        "model": "Inferrax/Qwen4-35B-A3B-rax",
+        "model_name": null,
+        "host": "127.0.0.1",
+        "port": 11559,
+        "max_model_len": null,
+        "max_sequences": 8,
+        "kv_cache": "fp16",
+        "target_quant": null,
+        "draft": null,
+        "no_draft": false,
+        "prefix_cache_entries": 1,
+        "offline": false
+      },
+      "engine_defaults": true
+    },
+    {
+      "name": "free-form values follow and override typed ones",
+      "model": "/Users/me/My Models/qwen",
+      "options": {
+        "context_length": "32k",
+        "concurrency": "2",
+        "kv_cache": "int8",
+        "extra": "--cc 4 --model-name \"My Model\""
+      },
+      "args": [
+        "serve", "--model", "/Users/me/My Models/qwen",
+        "--host", "127.0.0.1", "--port", "11559",
+        "--max-model-len", "32k", "--cc", "2", "--kv-cache", "int8",
+        "--cc", "4", "--model-name", "My Model", "--plain"
+      ],
+      "expect": {
+        "model": "/Users/me/My Models/qwen",
+        "model_name": "My Model",
+        "max_model_len": 32768,
+        "max_sequences": 4,
+        "kv_cache": "int8",
+        "target_quant": null
+      }
+    },
+    {
+      "name": "every typed control",
+      "model": "/models/big.rax",
+      "options": {
+        "host": "::",
+        "port": "8080",
+        "context_length": "131k",
+        "concurrency": "3",
+        "expert_cap": "16g",
+        "kv_cache": "fp32",
+        "quantization": "nvfp4",
+        "draft": "custom",
+        "draft_model": "/models/my draft",
+        "thinking": "high",
+        "prefix_cache_entries": "0",
+        "prefix_cache_disk": "8g",
+        "offline": true,
+        "extra": ""
+      },
+      "args": [
+        "serve", "--model", "/models/big.rax", "--host", "::", "--port", "8080",
+        "--max-model-len", "131k", "--cc", "3", "--expert-cap", "16g",
+        "--kv-cache", "fp32", "--quant", "nvfp4", "--draft", "/models/my draft",
+        "--thinking", "high", "--prefix-cache-entries", "0",
+        "--prefix-cache-disk-size", "8g", "--offline", "--plain"
+      ],
+      "expect": {
+        "host": "::",
+        "port": 8080,
+        "max_model_len": 131072,
+        "max_sequences": 3,
+        "expert_cache_bytes": 17179869184,
+        "kv_cache": "fp32",
+        "target_quant": "nvfp4",
+        "draft": "/models/my draft",
+        "no_draft": false,
+        "default_thinking": "high",
+        "prefix_cache_entries": 0,
+        "prefix_cache_disk_bytes": 8589934592,
+        "offline": true
+      }
+    },
+    {
+      "name": "draft off and a model format passed through",
+      "model": "org/model",
+      "options": {
+        "draft": "off",
+        "quantization": "mxfp4",
+        "extra": "--model-format=int8-row --token-budget 4k"
+      },
+      "args": [
+        "serve", "--model", "org/model", "--host", "127.0.0.1", "--port", "11559",
+        "--quant", "mxfp4", "--no-draft",
+        "--model-format=int8-row", "--token-budget", "4k", "--plain"
+      ],
+      "expect": {
+        "no_draft": true,
+        "draft": null,
+        "target_quant": "int8-row",
+        "token_budget": 4096
+      }
+    }
+  ],
+  "rejected_extra": [
+    { "extra": "--model other/model", "mentions": "model list" },
+    { "extra": "--model=other/model", "mentions": "model list" },
+    { "extra": "-m other/model", "mentions": "model list" },
+    { "extra": "-m=other/model", "mentions": "model list" },
+    { "extra": "--host 0.0.0.0", "mentions": "Host" },
+    { "extra": "--host=0.0.0.0", "mentions": "Host" },
+    { "extra": "--port 9000", "mentions": "Port" },
+    { "extra": "--port=9000", "mentions": "Port" },
+    { "extra": "--harness claude", "mentions": "--harness" },
+    { "extra": "--harness=claude", "mentions": "--harness" },
+    { "extra": "--config-only", "mentions": "--config-only" },
+    { "extra": "--config-only=true", "mentions": "--config-only" },
+    { "extra": "--no-launch", "mentions": "--no-launch" },
+    { "extra": "--no-launch=true", "mentions": "--no-launch" },
+    { "extra": "--cc 4 -- --help", "mentions": "--" },
+    { "extra": "--model-name \"unfinished", "mentions": "quote" }
+  ]
+}

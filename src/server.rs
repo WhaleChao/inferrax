@@ -3850,6 +3850,18 @@ struct InFlightTrack {
     first_token_at: Option<Instant>,
 }
 
+impl InFlightTrack {
+    /// `(elapsed_ms, ttft_ms, tok_s)` for this request as of `now`.
+    fn live_rate(&self, now: Instant) -> (f64, Option<f64>, f64) {
+        let elapsed_ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+        let ttft_ms = self
+            .first_token_at
+            .map(|t| t.duration_since(self.started).as_secs_f64() * 1000.0);
+        let tok_s = ui::compute_tok_s(self.output_tokens, elapsed_ms, ttft_ms);
+        (elapsed_ms, ttft_ms, tok_s)
+    }
+}
+
 #[derive(Clone, Default)]
 struct LiveStats {
     prefix: PrefixCacheStats,
@@ -3861,6 +3873,10 @@ struct LiveStats {
     memory: crate::MemoryStats,
     active_requests: usize,
     total_requests: u64,
+    /// Prompt tokens of every finished request (`recent` only keeps the last 32).
+    prompt_tokens_total: u64,
+    /// Time to first token of the latest request that produced one; kept while idle.
+    last_ttft_ms: Option<f64>,
     in_flight: Vec<InFlightTrack>,
     recent: VecDeque<CompletedReqView>,
 }
@@ -3882,11 +3898,7 @@ impl ServerTelemetry {
             .in_flight
             .iter()
             .map(|r| {
-                let elapsed_ms = now.duration_since(r.started).as_secs_f64() * 1000.0;
-                let ttft_ms = r
-                    .first_token_at
-                    .map(|t| t.duration_since(r.started).as_secs_f64() * 1000.0);
-                let live_tok_s = ui::compute_tok_s(r.output_tokens, elapsed_ms, ttft_ms);
+                let (elapsed_ms, ttft_ms, live_tok_s) = r.live_rate(now);
                 LiveReqView {
                     method: r.method.to_owned(),
                     path: r.path.to_owned(),
@@ -4135,6 +4147,15 @@ impl SharedState {
     fn finish_request(&self, id: &str, disk_tokens: usize, r: RequestLog<'_>) {
         let tok_s = ui::compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
         if let Ok(mut st) = self.stats.lock() {
+            // A short request can finish here before the engine thread stamps `first_token_at`.
+            let unstamped = st
+                .in_flight
+                .iter()
+                .any(|f| f.id == id && f.first_token_at.is_none());
+            if unstamped && r.ttft_ms.is_some() {
+                st.last_ttft_ms = r.ttft_ms;
+            }
+            st.prompt_tokens_total = st.prompt_tokens_total.saturating_add(r.prompt_tokens as u64);
             st.in_flight.retain(|f| f.id != id);
             if st.recent.len() >= 32 {
                 st.recent.pop_front();
@@ -4720,13 +4741,20 @@ impl Server {
                             if !tok_bumps.is_empty() || !finished_ids.is_empty() {
                                 if let Ok(mut st) = stats_thread.lock() {
                                     let now = Instant::now();
+                                    let mut new_ttft_ms = None;
                                     for (id, n) in &tok_bumps {
                                         if let Some(f) = st.in_flight.iter_mut().find(|r| &r.id == id) {
                                             if f.first_token_at.is_none() {
                                                 f.first_token_at = Some(now);
+                                                new_ttft_ms = Some(
+                                                    now.duration_since(f.started).as_secs_f64() * 1000.0,
+                                                );
                                             }
                                             f.output_tokens += *n;
                                         }
+                                    }
+                                    if new_ttft_ms.is_some() {
+                                        st.last_ttft_ms = new_ttft_ms;
                                     }
                                     if !finished_ids.is_empty() {
                                         st.in_flight.retain(|r| !finished_ids.iter().any(|fid| fid == &r.id));
@@ -5476,6 +5504,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
         ("GET", "/health") | ("GET", "/") => {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
             let disk = state.kv_store.as_ref().map(|k| k.stats()).or(st.prefix.disk);
+            let now = Instant::now();
+            let live_tok_s = st
+                .in_flight
+                .iter()
+                .fold(0.0, |sum, r| sum + r.live_rate(now).2);
             let template = match state.tokenizer.kind {
                 TemplateKind::Qwen4 => "qwen4",
                 TemplateKind::Qwen35 => "qwen35",
@@ -5498,6 +5531,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     "token_budget": state.config.token_budget,
                     "active_requests": st.active_requests,
                     "total_requests": st.total_requests,
+                    "throughput": {
+                        "output_tokens_total": state.total_tokens_generated.load(Ordering::Relaxed),
+                        "prompt_tokens_total": st.prompt_tokens_total,
+                        "live_tok_s": live_tok_s,
+                        "last_ttft_ms": st.last_ttft_ms,
+                    },
                     "lora": match state.lora_meta {
                         Some((rank, dense_modules, moe_modules)) => json!({
                             "enabled": true,

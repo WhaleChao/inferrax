@@ -1,0 +1,63 @@
+{
+  "status": "ok",
+  "engine": "inferrax",
+  "model": "test-model",
+  "template": "chatml",
+  "thinking": "off",
+  "vision": false,
+  "max_model_len": 32768,
+  "concurrency": 4,
+  "token_budget": 24576,
+  "active_requests": 2,
+  "total_requests": 17,
+  "throughput": {
+    "output_tokens_total": 4200,
+    "prompt_tokens_total": 9100,
+    "live_tok_s": 61.5,
+    "last_ttft_ms": 182.25
+  },
+  "lora": null,
+  "speculative": {
+    "enabled": true,
+    "format": "mxfp4",
+    "verified": 400,
+    "accepted": 300,
+    "replayed": 12
+  },
+  "prefix_cache": {
+    "capacity": 1,
+    "entries": 1,
+    "ram_entries": 1,
+    "hits": 9,
+    "misses": 3,
+    "cached_tokens_read": 6144,
+    "disk_enabled": false,
+    "disk_dir": null,
+    "disk_entries": 0,
+    "disk_bytes": 0,
+    "disk_cap_bytes": 0,
+    "disk_hits": 0,
+    "disk_misses": 0,
+    "disk_tokens_restored": 0,
+    "disk_bytes_read": 0,
+    "disk_bytes_written": 0,
+    "disk_writes": 0,
+    "disk_write_skips": 0,
+    "disk_evictions": 0,
+    "disk_corrupt": 0,
+    "disk_pending_writes": 0
+  },
+  "expert_cache": {
+    "resident_bytes": 8589934592,
+    "hits": 950,
+    "misses": 50
+  },
+  "memory": {
+    "phys_footprint_bytes": 13421772800,
+    "phys_footprint_peak_bytes": 15032385536,
+    "rss_peak_bytes": 16106127360,
+    "metal_allocated_bytes": 10737418240,
+    "shared_cache_bytes": 2147483648
+  },
+  "harness": "openai"
+}

@@ -219,6 +219,10 @@ On `Qwen3.5-9B-BF16`, on-load `--quant nvfp4` reaches **`71.1 tok/s`** in **`5.9
   <img src="docs/hud-dark.gif" alt="Live terminal telemetry HUD in inferrax serve." width="820">
 </p>
 
+## macOS app
+
+[`app/`](app/README.md) is a native macOS app that loads models, sets their `serve` arguments, and shows live usage charts in a window and at the MacBook notch.
+
 ## Supported architectures
 
 | Architecture | Execution path | Context, vision & speculation |
@@ -243,6 +247,7 @@ On `Qwen3.5-9B-BF16`, on-load `--quant nvfp4` reaches **`71.1 tok/s`** in **`5.9
 - `src/experts.rs`, `src/checkpoint.rs` — read-only mmap SafeTensors loader, content-sampled `kv_fingerprint`, on-load requantization, Ghost-LFU-SLRU GPU slab pool.
 - `src/scheduler.rs`, `vendor/surgecore/` — continuous batching, two-tier RAM + SSD prefix caching with multimodal hashing, cold burst coalescing, speculative verification.
 - `src/rax.rs`, `src/hf.rs`, `src/harness.rs`, `src/cli.rs`, `src/server.rs`, `src/ui.rs` — `.rax` archive format, pure-Rust HF Hub client, agent CLI launchers, OpenAI/Anthropic HTTP/SSE server, telemetry HUD.
+- `app/` — standalone macOS app ([README](app/README.md)).
 
 ## Build & test
 
